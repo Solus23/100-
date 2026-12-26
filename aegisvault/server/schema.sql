@@ -75,6 +75,30 @@ create index if not exists vault_items_updated_idx2
 create index if not exists vault_items_trashed_idx
     on public.vault_items (is_trashed) where is_trashed;
 
+-- Adaptive-streaming metadata (master upgrade). Variant rows are
+-- registered by clients that generated renditions on-device; processing
+-- jobs track the worker lifecycle. Created before their indexes.
+create table if not exists public.vault_item_variants (
+    id          uuid primary key default gen_random_uuid(),
+    item_id     uuid not null,
+    kind        text not null,
+    label       text not null,
+    width       integer,
+    height      integer,
+    bitrate_bps bigint,
+    codec       text,
+    storage_ref text not null,
+    created_at  timestamptz not null default now()
+);
+create table if not exists public.media_processing_jobs (
+    id          uuid primary key default gen_random_uuid(),
+    item_id     uuid not null,
+    status      text not null default 'queued',
+    error_code  text,
+    created_at  timestamptz not null default now(),
+    updated_at  timestamptz not null default now()
+);
+
 -- Hard-delete tombstones for the incremental sync change feed.
 create table if not exists public.vault_tombstones (
     id         uuid primary key,
@@ -102,6 +126,18 @@ create index if not exists vault_items_tags_idx
 
 create index if not exists vault_items_updated_idx
     on public.vault_items (updated_at);
+
+create index if not exists vault_item_variants_item_idx
+    on public.vault_item_variants (item_id);
+
+create index if not exists vault_item_variants_kind_idx
+    on public.vault_item_variants (item_id, kind);
+
+create index if not exists media_processing_jobs_item_idx
+    on public.media_processing_jobs (item_id);
+
+create index if not exists media_processing_jobs_status_idx
+    on public.media_processing_jobs (status);
 
 -- Keep updated_at honest even when a client forgets to send it.
 create or replace function public.vault_items_touch_updated_at()

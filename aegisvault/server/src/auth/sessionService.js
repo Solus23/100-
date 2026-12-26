@@ -261,7 +261,26 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
     return store.revokeOtherSessions(accountId, currentSessionId);
   }
 
+  /** Per-account generated-avatar configuration (opaque JSON object). */
+  async function getAvatarConfig(accountId) {
+    const raw = await store.getAvatar(accountId);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function saveAvatarConfig(accountId, config) {
+    await store.upsertAvatar(accountId, JSON.stringify(config));
+    return config;
+  }
+
   return {
+    getAvatarConfig,
+    saveAvatarConfig,
     store,
     exchangeIdToken,
     refreshSession,

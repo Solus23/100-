@@ -98,6 +98,36 @@ CREATE INDEX IF NOT EXISTS idx_vault_items_tg_message_id ON ${TABLE} (tg_message
 CREATE INDEX IF NOT EXISTS idx_vault_items_trashed ON ${TABLE} (is_trashed) WHERE is_trashed;
 CREATE INDEX IF NOT EXISTS idx_vault_items_updated_at ON ${TABLE} (updated_at, id);
 CREATE INDEX IF NOT EXISTS idx_vault_items_owner ON ${TABLE} (owner_id, created_at DESC);
+--
+-- Adaptive-streaming metadata (master upgrade). Additive only: variant rows
+-- are registered when a client generates renditions on-device (the bridge
+-- holds only ciphertext and can never transcode); processing jobs track
+-- worker attempts for deployments that process outside the E2E boundary.
+-- Tables are created before their indexes, like everything above.
+CREATE TABLE IF NOT EXISTS vault_item_variants (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  item_id     uuid NOT NULL,
+  kind        text NOT NULL,
+  label       text NOT NULL,
+  width       integer,
+  height      integer,
+  bitrate_bps bigint,
+  codec       text,
+  storage_ref text NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS media_processing_jobs (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  item_id     uuid NOT NULL,
+  status      text NOT NULL DEFAULT 'queued',
+  error_code  text,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_vault_item_variants_item ON vault_item_variants (item_id);
+CREATE INDEX IF NOT EXISTS idx_vault_item_variants_kind ON vault_item_variants (item_id, kind);
+CREATE INDEX IF NOT EXISTS idx_media_processing_jobs_item ON media_processing_jobs (item_id);
+CREATE INDEX IF NOT EXISTS idx_media_processing_jobs_status ON media_processing_jobs (status);
 `;
 
 /** Column order used by inserts, so values and placeholders cannot drift. */
@@ -204,6 +234,7 @@ export class PostgresVaultStore {
           ? null
           : Number(row.thumb_message_id),
       channel_id: row.channel_id ?? null,
+      owner_id: row.owner_id ?? null,
       content_sha256: row.content_sha256 ?? null,
       part_index: row.part_index ?? null,
       total_parts: row.total_parts ?? null,

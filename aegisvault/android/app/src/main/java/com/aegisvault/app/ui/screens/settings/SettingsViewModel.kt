@@ -42,8 +42,6 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         val wifiOnlyTransfers: Boolean = false,
         /** Transfers hold until charging. */
         val chargingOnlyTransfers: Boolean = false,
-        /** Liquid sign-in preview (demo auth) is enabled. */
-        val liquidAuthPreview: Boolean = false,
         /** Show the account sign-out row (auth gate active or preview on). */
         val showAccountSignOut: Boolean = false,
         /** Per-transfer speed cap in MB/s; 0 = unlimited. */
@@ -124,7 +122,6 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             transferLimitMb = (settings.transferRateLimitBytesPerSecond / (1024L * 1024L)).toInt(),
             transferConcurrency = settings.transferConcurrency,
             verboseLogging = settings.verboseLogging,
-            liquidAuthPreview = settings.liquidAuthPreview,
             showAccountSignOut = container.authGateActive,
         )
     }
@@ -256,14 +253,6 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         settings.setBiometricUnlock(enabled)
         if (!enabled) container.keyStore.clearBiometricKey()
         _state.value = _state.value.copy(biometric = enabled)
-    }
-
-    fun setLiquidAuthPreview(enabled: Boolean) {
-        settings.setLiquidAuthPreview(enabled)
-        _state.value = _state.value.copy(
-            liquidAuthPreview = enabled,
-            showAccountSignOut = container.authGateActive,
-        )
     }
 
     /** Explicit account sign-out (spec: no silent/remember-me sessions). */

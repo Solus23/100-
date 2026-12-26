@@ -1,3 +1,4 @@
+import kotlin.math.roundToLong
 package com.aegisvault.app.ui.screens.viewer
 
 import android.app.PictureInPictureParams
@@ -36,6 +37,16 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.ui.draw.alpha
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -653,6 +664,32 @@ private fun ExoVideoSurface(
     var hasVideoTrack by remember(player) { mutableStateOf(false) }
     var isPlaying by remember(player) { mutableStateOf(false) }
 
+    // Compose transport state: position/duration polled at 250 ms for the
+    // scrub slider + time readout (ExoPlayer reads are cheap field hits).
+    var playPositionMs by remember(player) { mutableLongStateOf(0L) }
+    var playDurationMs by remember(player) { mutableLongStateOf(0L) }
+    var scrubbing by remember(player) { mutableStateOf(false) }
+    var scrubMs by remember(player) { mutableFloatStateOf(0f) }
+    var isFullscreen by remember(player) { mutableStateOf(false) }
+    LaunchedEffect(player) {
+        val active = player ?: return@LaunchedEffect
+        while (true) {
+            if (!scrubbing) {
+                playPositionMs = active.currentPosition.coerceAtLeast(0L)
+                val d = active.duration
+                playDurationMs = if (d > 0L) d else 0L
+            }
+            delay(250)
+        }
+    }
+
+    // --- streaming quality (Settings -> Streaming Quality) ---
+    val onWifiNow = remember(player) { isOnWifi(context) }
+    var videoQualityPref by remember(player) {
+        mutableStateOf(container.settings.effectiveVideoQuality(isOnWifi(context)))
+    }
+    var videoQualityApplied by remember(player) { mutableStateOf(false) }
+
     // --- audio / subtitle track selection + frame stepping + screenshots --
     // Track groups mirror ExoPlayer's Tracks (updated in onTracksChanged).
     // textDisabled is tracked locally: it is the only mutator of the TEXT
@@ -693,6 +730,80 @@ private fun ExoVideoSurface(
         }
     }
 
+    // --- video quality helpers ---
+
+    fun videoTrackCandidates(): List<Pair<androidx.media3.common.Tracks.Group, Int>> =
+        trackGroups.filter { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
+            .flatMap { g -> (0 until g.length).filter { g.isTrackSupported(it) }.map { g to it } }
+
+    fun availableVideoHeights(): List<Int> =
+        videoTrackCandidates()
+            .map { (g, i) -> g.getTrackFormat(i).height }
+            .filter { it > 0 }
+            .distinct()
+            .sortedDescending()
+
+    fun bestVideoTrackForHeight(want: Int): Pair<androidx.media3.common.Tracks.Group, Int>? {
+        val candidates = videoTrackCandidates()
+            .map { (g, i) -> Triple(g, i, g.getTrackFormat(i).height) }
+            .filter { it.third > 0 }
+        if (candidates.isEmpty()) return null
+        val chosen = candidates.filter { it.third <= want }.maxByOrNull { it.third }
+            ?: candidates.minByOrNull { it.third }!!
+        return chosen.first to chosen.second
+    }
+
+    /**
+     * Effective target height: a concrete ladder value pins the closest
+     * track at/below it; "auto" leaves Media3's adaptive selection alone
+     * unless Data Saver caps cellular at ~480p; "original" never caps.
+     * Only real tracks are ever offered in the picker, so a single-track
+     * (progressive) stream honestly shows just Auto/Original.
+     */
+    fun effectiveVideoTargetHeight(): Int? = when (val pref = videoQualityPref) {
+        "original" -> null
+        "auto" -> if (!onWifiNow && container.settings.dataSaver) 480 else null
+        else -> pref.toIntOrNull()
+    }
+
+    fun applyVideoQuality(builder: androidx.media3.common.TrackSelectionParameters.Builder) {
+        val want = effectiveVideoTargetHeight() ?: return
+        bestVideoTrackForHeight(want)?.let { (g, i) ->
+            builder.addOverride(androidx.media3.common.TrackSelectionOverride(g.mediaTrackGroup, i))
+        }
+    }
+
+    fun selectVideoQuality(pref: String) {
+        val active = player ?: return
+        videoQualityPref = pref
+        if (onWifiNow) container.settings.setVideoQualityWifi(pref)
+        else container.settings.setVideoQualityMobile(pref)
+        val keepAudio = currentSelection(androidx.media3.common.C.TRACK_TYPE_AUDIO)
+        val keepText = if (textDisabled) null else currentSelection(androidx.media3.common.C.TRACK_TYPE_TEXT)
+        val builder = androidx.media3.common.TrackSelectionParameters.DEFAULT.buildUpon()
+            .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, textDisabled)
+        keepAudio?.let { (g, i) ->
+            builder.addOverride(androidx.media3.common.TrackSelectionOverride(g.mediaTrackGroup, i))
+        }
+        keepText?.let { (g, i) ->
+            builder.addOverride(androidx.media3.common.TrackSelectionOverride(g.mediaTrackGroup, i))
+        }
+        applyVideoQuality(builder)
+        active.trackSelectionParameters = builder.build()
+    }
+
+    /**
+     * One nominal frame at the selected video track's real frame rate
+     * (Format.frameRate, e.g. 23.976/25/50), clamped to a sane range;
+     * falls back to 33 ms (≈30 fps) when the container reports no rate.
+     */
+    fun frameStepMs(): Long {
+        val selected = currentSelection(androidx.media3.common.C.TRACK_TYPE_VIDEO)
+            ?: videoTrackCandidates().firstOrNull()
+        val fps = selected?.let { (g, i) -> g.getTrackFormat(i).frameRate } ?: 0f
+        return if (fps > 0f) (1000f / fps).roundToLong().coerceIn(4L, 200L) else 33L
+    }
+
     fun selectAudioTrack(group: androidx.media3.common.Tracks.Group, index: Int) {
         val active = player ?: return
         val keepText = if (textDisabled) null else currentSelection(androidx.media3.common.C.TRACK_TYPE_TEXT)
@@ -705,6 +816,7 @@ private fun ExoVideoSurface(
         keepText?.let { (g, i) ->
             builder.addOverride(androidx.media3.common.TrackSelectionOverride(g.mediaTrackGroup, i))
         }
+        applyVideoQuality(builder)
         active.trackSelectionParameters = builder.build()
     }
 
@@ -720,6 +832,29 @@ private fun ExoVideoSurface(
         if (group != null) {
             builder.addOverride(androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, index))
         }
+        applyVideoQuality(builder)
+        active.trackSelectionParameters = builder.build()
+    }
+
+    // Apply the saved quality ladder as soon as the video tracks are
+    // known (once per player; later rebuilds go through the selectors).
+    LaunchedEffect(trackGroups) {
+        val active = player ?: return@LaunchedEffect
+        if (videoQualityApplied || trackGroups.none { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }) {
+            return@LaunchedEffect
+        }
+        videoQualityApplied = true
+        val keepAudio = currentSelection(androidx.media3.common.C.TRACK_TYPE_AUDIO)
+        val keepText = if (textDisabled) null else currentSelection(androidx.media3.common.C.TRACK_TYPE_TEXT)
+        val builder = androidx.media3.common.TrackSelectionParameters.DEFAULT.buildUpon()
+            .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, textDisabled)
+        keepAudio?.let { (g, i) ->
+            builder.addOverride(androidx.media3.common.TrackSelectionOverride(g.mediaTrackGroup, i))
+        }
+        keepText?.let { (g, i) ->
+            builder.addOverride(androidx.media3.common.TrackSelectionOverride(g.mediaTrackGroup, i))
+        }
+        applyVideoQuality(builder)
         active.trackSelectionParameters = builder.build()
     }
 
@@ -831,7 +966,12 @@ private fun ExoVideoSurface(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
         if (player == null) {
             Text(
                 text = partsError ?: "Preparing…",
@@ -851,7 +991,10 @@ private fun ExoVideoSurface(
                 inflated.apply {
                     playerViewRef.value = this
                     this.player = player
-                    useController = true
+                    // No stock controller: the Compose transport below the
+                    // stage owns play/seek/time in normal layout flow, so
+                    // nothing can overlap the picture at any aspect.
+                    useController = false
                     setShowBuffering(androidx.media3.ui.PlayerView.SHOW_BUFFERING_ALWAYS)
                     // A solid black stage behind the white controls, whatever theme is active.
                     setBackgroundColor(android.graphics.Color.BLACK)
@@ -956,38 +1099,37 @@ private fun ExoVideoSurface(
                     onClick = { captureScreenshot() },
                 )
             }
-        }
-
-        // Frame stepping: pause first so a step lands on a still frame, then
-        // seek one nominal 30fps frame (players expose no exact frame-step
-        // API this media3 version resolves; a paused seek lands on the frame
-        // at that timestamp). Shown only while paused: floating over playing
-        // video they obstruct the picture (and subtitle area), and stepping
-        // is meaningless mid-playback anyway.
-        if (!isPlaying) Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = 10.dp, bottom = 64.dp),
-        ) {
-            NeumChip(
-                label = "\u22121 frame",
-                selected = false,
-                onClick = {
-                    player.pause()
-                    player.seekTo((player.currentPosition - 33L).coerceAtLeast(0L))
-                },
-            )
-            NeumChip(
-                label = "+1 frame",
-                selected = false,
-                onClick = {
-                    player.pause()
-                    val target = player.currentPosition + 33L
-                    val duration = player.duration
-                    player.seekTo(if (duration > 0L) minOf(target, duration) else target)
-                },
-            )
+            if (hasVideoTrack && availableVideoHeights().size > 1) {
+                val currentLabel = when (videoQualityPref) {
+                    "auto" -> "Auto"
+                    "original" -> "Original"
+                    else -> videoQualityPref + "p"
+                }
+                NeumChip(
+                    label = "Quality \u00b7 $currentLabel",
+                    selected = pickerFor == androidx.media3.common.C.TRACK_TYPE_VIDEO,
+                    onClick = {
+                        pickerFor = if (pickerFor == androidx.media3.common.C.TRACK_TYPE_VIDEO) {
+                            null
+                        } else {
+                            androidx.media3.common.C.TRACK_TYPE_VIDEO
+                        }
+                    },
+                )
+                if (container.settings.showPlaybackInfo) {
+                    val sel = currentSelection(androidx.media3.common.C.TRACK_TYPE_VIDEO)
+                    val format = sel?.let { (g, idx) -> g.getTrackFormat(idx) }
+                    Text(
+                        text = format?.let {
+                            val fps = if (it.frameRate > 0f) " \u00b7 ${it.frameRate.toInt()} fps" else ""
+                            "${it.width}x${it.height}$fps"
+                        } ?: "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = androidx.compose.ui.graphics.Color(0xAAFFFFFF),
+                        maxLines = 1,
+                    )
+                }
+            }
         }
 
         // Screenshot result toast (in the stage, auto-clearing).
@@ -998,26 +1140,32 @@ private fun ExoVideoSurface(
                 onClick = {},
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 118.dp),
+                    .padding(bottom = 16.dp),
             )
         }
 
-        // Track picker panel.
+        // Track / quality picker panel (anchored to the stage box bottom,
+        // just above the stepper band - never over the transport).
         pickerFor?.let { type ->
             val isAudio = type == androidx.media3.common.C.TRACK_TYPE_AUDIO
+            val isVideo = type == androidx.media3.common.C.TRACK_TYPE_VIDEO
             val groups = trackGroups.filter { it.type == type }
             NeumSurface(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = 16.dp, vertical = 0.dp)
-                    .padding(bottom = 170.dp)
+                    .padding(bottom = 16.dp)
                     .fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
                 elevation = 6.dp,
             ) {
                 Column(Modifier.padding(12.dp)) {
                     Text(
-                        text = if (isAudio) "Audio track" else "Subtitles",
+                        text = when {
+                            isAudio -> "Audio track"
+                            isVideo -> "Video quality"
+                            else -> "Subtitles"
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         color = NeumTheme.colors.textPrimary,
                     )
@@ -1026,45 +1174,79 @@ private fun ExoVideoSurface(
                         modifier = Modifier.heightIn(max = 220.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (!isAudio) {
-                            item(key = "off") {
+                        if (isVideo) {
+                            item(key = "q-auto") {
                                 NeumChip(
-                                    label = "Off",
-                                    selected = textDisabled,
+                                    label = "Auto",
+                                    selected = videoQualityPref == "auto",
                                     onClick = {
-                                        selectTextTrack(null, -1)
+                                        selectVideoQuality("auto")
+                                        pickerFor = null
+                                    },
+                                )
+                            }
+                            items(availableVideoHeights(), key = { "q-$it" }) { height ->
+                                NeumChip(
+                                    label = "${height}p",
+                                    selected = videoQualityPref == height.toString(),
+                                    onClick = {
+                                        selectVideoQuality(height.toString())
+                                        pickerFor = null
+                                    },
+                                )
+                            }
+                            item(key = "q-original") {
+                                NeumChip(
+                                    label = "Original",
+                                    selected = videoQualityPref == "original",
+                                    onClick = {
+                                        selectVideoQuality("original")
+                                        pickerFor = null
+                                    },
+                                )
+                            }
+                        } else {
+                            if (!isAudio) {
+                                item(key = "off") {
+                                    NeumChip(
+                                        label = "Off",
+                                        selected = textDisabled,
+                                        onClick = {
+                                            selectTextTrack(null, -1)
+                                            pickerFor = null
+                                        },
+                                    )
+                                }
+                            }
+                            items(
+                                groups.flatMap { g -> (0 until g.length).map { g to it } },
+                                key = { (g, i) -> "${g.mediaTrackGroup}#$i" },
+                            ) { (group, index) ->
+                                val selected = if (isAudio) {
+                                    currentSelection(type)?.let { it.first == group && it.second == index } == true
+                                } else {
+                                    !textDisabled &&
+                                        currentSelection(type)?.let { it.first == group && it.second == index } == true
+                                }
+                                NeumChip(
+                                    label = trackLabel(group, index),
+                                    selected = selected,
+                                    onClick = {
+                                        if (isAudio) {
+                                            selectAudioTrack(group, index)
+                                        } else {
+                                            selectTextTrack(group, index)
+                                        }
                                         pickerFor = null
                                     },
                                 )
                             }
                         }
-                        items(
-                            groups.flatMap { g -> (0 until g.length).map { g to it } },
-                            key = { (g, i) -> "${g.mediaTrackGroup}#$i" },
-                        ) { (group, index) ->
-                            val selected = if (isAudio) {
-                                currentSelection(type)?.let { it.first == group && it.second == index } == true
-                            } else {
-                                !textDisabled &&
-                                    currentSelection(type)?.let { it.first == group && it.second == index } == true
-                            }
-                            NeumChip(
-                                label = trackLabel(group, index),
-                                selected = selected,
-                                onClick = {
-                                    if (isAudio) {
-                                        selectAudioTrack(group, index)
-                                    } else {
-                                        selectTextTrack(group, index)
-                                    }
-                                    pickerFor = null
-                                },
-                            )
-                        }
                     }
                 }
             }
         }
+
         failure.value?.let { reason ->
             Column(
                 modifier = Modifier
@@ -1090,8 +1272,194 @@ private fun ExoVideoSurface(
             }
         }
         }
+        } // close weighted stage Box
+
+        // Frame stepping lives in its own in-flow band between the picture
+        // and the transport bar - never floating over the timeline or the
+        // subtitle area, in portrait, landscape or tablet sizes. Steps use
+        // the selected track's real frame rate and are enabled only while
+        // paused; playback state is otherwise untouched, so resuming
+        // continues from the stepped frame. Targets are >= 48dp.
+        if (hasVideoTrack && player != null) {
+            val stepMs = frameStepMs()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FrameStepButton(
+                    label = "\u22121 frame",
+                    enabled = !isPlaying,
+                    onClick = {
+                        player.pause()
+                        player.seekTo((player.currentPosition - stepMs).coerceAtLeast(0L))
+                    },
+                )
+                Spacer(Modifier.width(12.dp))
+                FrameStepButton(
+                    label = "+1 frame",
+                    enabled = !isPlaying,
+                    onClick = {
+                        player.pause()
+                        val target = player.currentPosition + stepMs
+                        val duration = player.duration
+                        player.seekTo(if (duration > 0L) minOf(target, duration) else target)
+                    },
+                )
+            }
+        }
+
+        // Compose transport in normal flow below the stage (the stock
+        // PlayerView controller is disabled): -/+10 s, play/pause, the
+        // scrub timeline with time readout, and a fullscreen toggle.
+        // navigationBarsPadding keeps it clear of the gesture bar.
+        if (player != null) {
+            val durationMs = playDurationMs
+            val shownMs = if (scrubbing) scrubMs.toLong() else playPositionMs
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = {
+                        player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L))
+                    },
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Replay10,
+                        contentDescription = "Back 10 seconds",
+                        tint = androidx.compose.ui.graphics.Color.White,
+                    )
+                }
+                IconButton(
+                    onClick = { if (isPlaying) player.pause() else player.play() },
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) {
+                            androidx.compose.material.icons.Icons.Outlined.Pause
+                        } else {
+                            androidx.compose.material.icons.Icons.Outlined.PlayArrow
+                        },
+                        contentDescription = if (isPlaying) "Pause" else "Play",
+                        tint = androidx.compose.ui.graphics.Color.White,
+                        modifier = Modifier.size(32.dp),
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        val target = player.currentPosition + 10_000L
+                        val d = player.duration
+                        player.seekTo(if (d > 0L) minOf(target, d) else target)
+                    },
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Forward10,
+                        contentDescription = "Forward 10 seconds",
+                        tint = androidx.compose.ui.graphics.Color.White,
+                    )
+                }
+                Slider(
+                    value = shownMs.toFloat(),
+                    onValueChange = { value ->
+                        scrubbing = true
+                        scrubMs = value
+                    },
+                    onValueChangeFinished = {
+                        player.seekTo(scrubMs.toLong())
+                        playPositionMs = scrubMs.toLong()
+                        scrubbing = false
+                    },
+                    enabled = durationMs > 0L,
+                    valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
+                    colors = SliderDefaults.colors(
+                        thumbColor = androidx.compose.ui.graphics.Color.White,
+                        activeTrackColor = androidx.compose.ui.graphics.Color.White,
+                        inactiveTrackColor = androidx.compose.ui.graphics.Color(0x66FFFFFF),
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "${formatPlayTime(shownMs)} / ${formatPlayTime(durationMs)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = androidx.compose.ui.graphics.Color.White,
+                    maxLines = 1,
+                )
+                IconButton(
+                    onClick = {
+                        val activity = context as? android.app.Activity
+                        isFullscreen = !isFullscreen
+                        activity?.requestedOrientation = if (isFullscreen) {
+                            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        } else {
+                            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                    },
+                ) {
+                    Icon(
+                        imageVector = if (isFullscreen) {
+                            Icons.Filled.FullscreenExit
+                        } else {
+                            Icons.Filled.Fullscreen
+                        },
+                        contentDescription = if (isFullscreen) "Exit fullscreen" else "Fullscreen",
+                        tint = androidx.compose.ui.graphics.Color.White,
+                    )
+                }
+            }
+        }
     }
 }
+
+/** m:ss (or h:mm:ss) for the transport time readout. */
+private fun formatPlayTime(ms: Long): String {
+    val totalSeconds = ms.coerceAtLeast(0L) / 1000L
+    val hours = totalSeconds / 3600
+    val minutes = (totalSeconds % 3600) / 60
+    val seconds = totalSeconds % 60
+    return if (hours > 0) {
+        "%d:%02d:%02d".format(hours, minutes, seconds)
+    } else {
+        "%d:%02d".format(minutes, seconds)
+    }
+}
+
+/** True on Wi-Fi/Ethernet; cellular and unknown both count as mobile data. */
+private fun isOnWifi(context: android.content.Context): Boolean {
+    val manager = context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+        as? android.net.ConnectivityManager ?: return true
+    val network = manager.activeNetwork ?: return true
+    val caps = manager.getNetworkCapabilities(network) ?: return true
+    return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+        caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+}
+
+/** Frame-stepper button: pill with a >= 48dp touch target (spec section 2). */
+@Composable
+private fun FrameStepButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(50),
+        color = androidx.compose.ui.graphics.Color(0xFF1B1B1F),
+        contentColor = androidx.compose.ui.graphics.Color.White,
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .alpha(if (enabled) 1f else 0.45f),
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(text = label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        }
+    }
+}
+
 
 @Composable
 private fun NoPreview(item: VaultItem) {

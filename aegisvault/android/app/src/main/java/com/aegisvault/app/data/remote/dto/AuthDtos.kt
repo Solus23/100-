@@ -23,6 +23,14 @@ data class AuthAccountDto(
 )
 
 /** GET /auth/me payload: { account } and nothing else. */
+data class AvatarResponse(
+    @SerializedName("avatar") val avatar: Map<String, Int>? = null,
+)
+
+data class AvatarRequest(
+    @SerializedName("config") val config: Map<String, Int>,
+)
+
 data class MeResponse(
     @SerializedName("account") val account: AuthAccountDto? = null,
 )

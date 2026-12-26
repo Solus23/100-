@@ -7,6 +7,8 @@ import com.aegisvault.app.data.remote.dto.DeviceListResponse
 import com.aegisvault.app.data.remote.dto.MeResponse
 import com.aegisvault.app.data.remote.dto.RevokeDeviceResponse
 import com.aegisvault.app.data.remote.dto.RevokeOthersResponse
+import com.aegisvault.app.data.remote.dto.AvatarRequest
+import com.aegisvault.app.data.remote.dto.AvatarResponse
 import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.Body
@@ -15,6 +17,7 @@ import retrofit2.http.POST
 import retrofit2.http.GET
 import retrofit2.http.DELETE
 import retrofit2.http.Path
+import retrofit2.http.PUT
 
 /**
  * Retrofit contract for the bridge's account-auth routes (`/auth/...`).
@@ -53,6 +56,17 @@ interface AuthApi {
         @Header("Authorization") bearer: String,
         @Path("id") id: String,
     ): Response<RevokeDeviceResponse>
+
+    /** This account's generated-avatar configuration (compact indices). */
+    @GET("auth/avatar")
+    suspend fun avatar(@Header("Authorization") bearer: String): Response<AvatarResponse>
+
+    /** Persist this account's avatar configuration. */
+    @PUT("auth/avatar")
+    suspend fun saveAvatar(
+        @Header("Authorization") bearer: String,
+        @Body body: AvatarRequest,
+    ): Response<AvatarResponse>
 
     /** Revoke every session except the requesting one. */
     @POST("auth/devices/revoke-others")

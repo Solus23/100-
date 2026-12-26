@@ -131,6 +131,8 @@ fun VaultScreen(
     onOpenProfile: () -> Unit = {},
     profileInitials: String = "",
     profilePhotoUrl: String? = null,
+    avatarConfig: com.aegisvault.app.ui.avatar.AvatarConfig? = null,
+    avatarCustom: androidx.compose.ui.graphics.ImageBitmap? = null,
 ) {
     LaunchedEffect(Unit) {
         // The channel is the ViewModel's only out-of-band channel; nothing else
@@ -296,7 +298,19 @@ fun VaultScreen(
                 }
                 NeumCircleButton(diameter = 42.dp, onClick = onOpenProfile) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        if (profilePhotoUrl != null) {
+                        if (avatarCustom != null) {
+                            androidx.compose.foundation.Image(
+                                bitmap = avatarCustom,
+                                contentDescription = "Your profile",
+                                modifier = Modifier.fillMaxSize().clip(CircleShape),
+                                contentScale = ContentScale.Crop,
+                            )
+                        } else if (avatarConfig != null) {
+                            com.aegisvault.app.ui.avatar.VaultAvatar(
+                                config = avatarConfig,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else if (profilePhotoUrl != null) {
                             AsyncImage(
                                 model = profilePhotoUrl,
                                 contentDescription = "Your profile",

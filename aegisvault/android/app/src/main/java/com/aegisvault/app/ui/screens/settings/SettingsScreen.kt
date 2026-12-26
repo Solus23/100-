@@ -430,18 +430,6 @@ fun SettingsScreen(
                     checked = state.biometric,
                     onCheckedChange = viewModel::setBiometric,
                 )
-                NeumDivider(Modifier.padding(vertical = 12.dp))
-                ToggleRow(
-                    icon = Icons.Outlined.WaterDrop,
-                    title = "Liquid sign-in preview",
-                    subtitle = if (state.liquidAuthPreview) {
-                        "Sign-in stands in front of vault unlock"
-                    } else {
-                        "Try the new sign-in flow"
-                    },
-                    checked = state.liquidAuthPreview,
-                    onCheckedChange = viewModel::setLiquidAuthPreview,
-                )
                 if (state.showAccountSignOut) {
                     Row(
                         modifier = Modifier

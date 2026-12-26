@@ -155,9 +155,12 @@ class AppContainer(context: Context) {
     }
 
     /**
-     * True when the liquid sign-in gate stands in front of vault unlock:
-     * mandatory after owner migration, or while the demo preview is on.
-     * Default false — existing PIN unlock flow is untouched until then.
+     * True when the liquid sign-in gate stands in front of vault unlock.
+     * Liquid Login is the default first-launch flow (the preview toggle
+     * was removed and legacy values migrate to true in SecureSettings);
+     * late owner-migration installs also set authGateMandatory. The vault
+     * PIN unlock stays behind the gate either way — signing in restores
+     * the session, it never replaces the encryption-key unlock.
      */
     val authGateActive: Boolean
         get() = settings.state.value.authGateMandatory || settings.state.value.liquidAuthPreview
