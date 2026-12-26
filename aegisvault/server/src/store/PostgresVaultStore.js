@@ -128,6 +128,17 @@ CREATE INDEX IF NOT EXISTS idx_vault_item_variants_item ON vault_item_variants (
 CREATE INDEX IF NOT EXISTS idx_vault_item_variants_kind ON vault_item_variants (item_id, kind);
 CREATE INDEX IF NOT EXISTS idx_media_processing_jobs_item ON media_processing_jobs (item_id);
 CREATE INDEX IF NOT EXISTS idx_media_processing_jobs_status ON media_processing_jobs (status);
+--
+-- Row-level security (Supabase deployments): the bridge connects as the
+-- postgres/service_role database role (both BYPASSRLS), so enabling RLS
+-- here does not affect it, while anon/authenticated PostgREST roles get
+-- no implicit access. Intentionally no policies: Firebase UIDs are not
+-- Supabase auth.uid() values, and direct client access stays denied.
+-- (Grants are revoked/granted by the RLS migration in
+-- migrations/20261226_enable_vault_rls.sql; this statement only flips
+-- the RLS flag, which is safe on plain PostgreSQL too.)
+ALTER TABLE ${TABLE} ENABLE ROW LEVEL SECURITY;
+ALTER TABLE vault_tombstones ENABLE ROW LEVEL SECURITY;
 `;
 
 /** Column order used by inserts, so values and placeholders cannot drift. */

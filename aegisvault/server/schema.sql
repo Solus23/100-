@@ -163,3 +163,30 @@ alter table public.vault_items enable row level security;
 revoke all on public.vault_items from anon;
 revoke all on public.vault_items from authenticated;
 grant all on public.vault_items to service_role;
+
+-- Account/session/key-backup tables are created by the bridge stores on
+-- boot; lock them down the same way (guarded, so this file also runs on
+-- the pair-store deployment that has no vault_accounts table). Canonical
+-- migration: migrations/20261226_enable_vault_rls.sql. The bridge also
+-- enables RLS itself on boot (AccountStore/KeyBackupStore DDL).
+do $$
+declare
+  t text;
+  store_tables text[] := array['vault_accounts', 'vault_sessions', 'vault_key_backup'];
+begin
+  foreach t in array store_tables loop
+    if to_regclass('public.' || t) is null then
+      continue;
+    end if;
+    execute format('alter table public.%I enable row level security', t);
+    if exists (select 1 from pg_roles where rolname = 'anon') then
+      execute format('revoke all on public.%I from anon', t);
+    end if;
+    if exists (select 1 from pg_roles where rolname = 'authenticated') then
+      execute format('revoke all on public.%I from authenticated', t);
+    end if;
+    if exists (select 1 from pg_roles where rolname = 'service_role') then
+      execute format('grant all on public.%I to service_role', t);
+    end if;
+  end loop;
+end $$;

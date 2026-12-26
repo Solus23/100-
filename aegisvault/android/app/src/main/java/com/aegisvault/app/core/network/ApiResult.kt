@@ -32,7 +32,9 @@ inline fun <T, R> Response<T>.toApiResult(transform: (T) -> R): ApiResult<R> {
     val raw = errorBody()?.string()
     val parsed = runCatching { Gson().fromJson(raw, ApiErrorBody::class.java) }.getOrNull()
     return ApiResult.Failure(
-        message = parsed?.error?.message ?: httpFailureMessage(code(), "HTTP ${code()} ${message()}".trim()),
+        message = authFailureMessage(code(), parsed?.error?.message)
+            ?: parsed?.error?.message
+            ?: httpFailureMessage(code(), "HTTP ${code()} ${message()}".trim()),
         status = code(),
         code = parsed?.error?.code,
         retryAfterSeconds = parsed?.error?.retryAfter,
@@ -52,6 +54,35 @@ fun httpFailureMessage(status: Int, fallback: String): String = when (status) {
     429 -> "Too many requests. Wait a moment and try again."
     502, 503 -> "The server is starting up. Try again in a moment."
     else -> fallback
+}
+
+/**
+ * User-facing wording for the bridge's authentication rejections.
+ *
+ * The server's own messages name the legacy secret even for session
+ * failures (transitional dual-accept fallthrough), which read as a
+ * "token mismatch" on signed-in installs. Map the known token failures
+ * to missing / expired-or-rejected / wrong-secret sentences; anything
+ * else (account disabled, email unverified, …) keeps the server text.
+ * No token values ever appear here.
+ */
+fun authFailureMessage(status: Int, serverMessage: String?): String? {
+    if (status != 401 && status != 403) return null
+    val message = serverMessage?.lowercase().orEmpty()
+    return when {
+        message.contains("authorization header must be") ->
+            "You're not signed in on this phone yet. Sign in again to continue."
+        message.contains("session token is required") ||
+            message.contains("invalid or expired session") ||
+            message.contains("invalid or expired access token") ||
+            message.contains("refresh token expired") ->
+            "Your session expired or was rejected. Sign in again to continue."
+        message.contains("invalid refresh token") || message.contains("session revoked") ->
+            "Your session was revoked or expired. Sign in again to continue."
+        message.contains("invalid vault api secret") ->
+            "The server secret was rejected. Check it in Settings, or sign in again."
+        else -> null
+    }
 }
 
 /** Plain-language text for a socket-level failure. */

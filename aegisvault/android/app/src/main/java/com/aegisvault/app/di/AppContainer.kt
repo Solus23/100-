@@ -124,14 +124,35 @@ class AppContainer(context: Context) {
         )
     }
 
+    /** UID of the signed-in, email-verified Firebase user, if any. */
+    private fun verifiedFirebaseUid(): String? =
+        if (authProvider.kind != com.aegisvault.app.auth.ProviderKind.FIREBASE) {
+            null
+        } else {
+            authProvider.currentUser()?.takeIf { it.emailVerified }?.uid?.takeIf { it.isNotBlank() }
+        }
+
+    /**
+     * Stored backend access token for the verified Firebase user — their
+     * own account only, so a leftover session from a previous account is
+     * never presented — even just past expiry: the OkHttp authenticator
+     * renews single-flight and retries once on a 401.
+     */
+    private fun sessionTokenForVerifiedUser(): String? {
+        val uid = verifiedFirebaseUid() ?: return null
+        return authSessions.storedBackendAccessTokenFor(uid) ?: authSessions.validAccessTokenFor(uid)
+    }
+
     /**
      * Authorization header for vault routes, read fresh on every call.
      *
      * Prefers the stored TELEVAULT backend session token whenever one
      * exists — even just past expiry, because the OkHttp authenticator
-     * renews single-flight and retries once on a 401. Falls back to the
-     * legacy shared secret only when no backend session is stored
-     * (mock/demo sign-ins, pre-migration installs). Never returns a mock
+     * renews single-flight and retries once on a 401. A verified Firebase
+     * user NEVER falls back to the legacy shared secret (see the empty
+     * header path in the body); the secret is presented only with no
+     * verified Firebase identity (mock/demo sign-ins, secret-only
+     * pre-migration installs). Never returns a mock
      * token: the bridge would (rightly) reject it.
      *
      * Deploy order matters: the bridge must be redeployed with
@@ -148,26 +169,41 @@ class AppContainer(context: Context) {
             // expired session for the legacy secret — invisible while
             // AUTH_REQUIRED=false, a hard 401 on every vault call after
             // the migration flip, with no renewal path anywhere.
-            authSessions.storedBackendAccessToken()?.let { return "Bearer $it" }
-            authSessions.validAccessToken()?.let { return "Bearer $it" }
+            sessionTokenForVerifiedUser()?.let { return "Bearer $it" }
+            // Verified Firebase identity but no stored backend session yet
+            // (fresh-install exchange in flight, or a transient exchange
+            // failure at sign-in): never substitute the legacy secret for
+            // the account session. The empty header makes the server 401,
+            // and the OkHttp authenticator exchanges/refreshes for the
+            // current user and retries the call once.
+            if (verifiedFirebaseUid() != null) return ""
         }
         return "Bearer ${settings.apiSecret}"
     }
 
     /**
      * True when this install holds any credential the bridge will accept:
-     * a stored backend session (fresh Google sign-in on a new phone) or the
-     * legacy shared secret. Fresh-install UI that used to key off the secret
+     * a verified Firebase identity (backend session stored, or exchangeable
+     * on demand) or, without one, the legacy shared secret.
+     * Fresh-install UI that used to key off the secret
      * alone (connection probe, "server set up" checks, the existing-vault
      * setup guard) must ask here instead, or a signed-in phone with no
      * secret typed yet reads as unconfigured — and the setup guard reads as
      * "no vault on the server", which is how a replacement master key got
      * minted over an existing vault.
      */
-    fun hasUsableCredential(): Boolean = probeToken(
-        authSessions.storedBackendAccessToken() ?: authSessions.validAccessToken(),
-        settings.apiSecret,
-    ) != null
+    fun hasUsableCredential(): Boolean {
+        // A verified Firebase user can always obtain a backend session on
+        // demand (sign-in exchange, refresh rotation, authenticator
+        // retry), so the install counts as configured even in the window
+        // before the first exchange lands. Without a verified identity,
+        // a stored session token or the legacy secret is the credential.
+        if (verifiedFirebaseUid() != null) return true
+        return probeToken(
+            authSessions.storedBackendAccessToken() ?: authSessions.validAccessToken(),
+            settings.apiSecret,
+        ) != null
+    }
 
     /**
      * True when the liquid sign-in gate stands in front of vault unlock.
@@ -184,7 +220,7 @@ class AppContainer(context: Context) {
         NetworkModule(
             settings,
             tokenRefresher = { authViewModel.refreshAccessToken() },
-            currentAccessToken = { authSessions.storedBackendAccessToken() },
+            currentAccessToken = { sessionTokenForVerifiedUser() },
         )
     }
     /**
@@ -709,13 +745,31 @@ class AppContainer(context: Context) {
         // Session-first, like every vault call (see vaultBearer): a fresh
         // install that just signed in with Google has a backend session but
         // no legacy secret yet, and the probe must not report that as a
-        // broken token. The legacy secret remains the fallback credential.
-        val token = probeToken(
-            authSessions.storedBackendAccessToken() ?: authSessions.validAccessToken(),
-            settings.apiSecret,
-        ) ?: return@withContext ConnectionStatus.Broken(
-            "No sign-in or secret on this phone yet. Sign in, or add the server secret in Settings.",
-        )
+        // broken token. A verified Firebase user with no stored session
+        // (sign-in exchange transiently failed, or it expired with no
+        // refresh token left) renews/exchanges on demand here — the legacy
+        // secret is never substituted for a signed-in account. Without a
+        // verified identity the legacy secret remains the credential.
+        val verifiedUid = verifiedFirebaseUid()
+        var token = sessionTokenForVerifiedUser()
+        if (token == null && verifiedUid != null) {
+            token = authViewModel.freshAccessToken()
+        }
+        if (token == null && verifiedUid == null) {
+            token = probeToken(
+                authSessions.storedBackendAccessToken() ?: authSessions.validAccessToken(),
+                settings.apiSecret,
+            )
+        }
+        if (token.isNullOrBlank()) {
+            return@withContext ConnectionStatus.Broken(
+                if (verifiedUid != null) {
+                    "Your sign-in couldn't be refreshed. Sign in again, then tap Retry."
+                } else {
+                    "No sign-in or secret on this phone yet. Sign in, or add the server secret in Settings."
+                },
+            )
+        }
         if (token.any { it.code < 0x20 || it.code > 0x7E }) {
             return@withContext ConnectionStatus.Broken(
                 "The credential contains characters that can't be sent. Use plain ASCII only.",

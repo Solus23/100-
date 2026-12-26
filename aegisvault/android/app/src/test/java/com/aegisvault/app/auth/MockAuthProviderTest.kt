@@ -163,6 +163,12 @@ class AuthSessionStoreTest {
         assertEquals(90_000L, current.refreshExpiresAtMs)
         assertEquals("access-1", sessions.validAccessToken())
         assertEquals("refresh-1", sessions.validRefreshTokenFor("uid-1"))
+        // Uid-scoped request-path accessors: another account never yields
+        // this session's token (account-switch / stale-record safety).
+        assertEquals("access-1", sessions.storedBackendAccessTokenFor("uid-1"))
+        assertEquals("access-1", sessions.validAccessTokenFor("uid-1"))
+        assertNull(sessions.storedBackendAccessTokenFor("uid-2"))
+        assertNull(sessions.validAccessTokenFor("uid-2"))
         // Refresh tokens never cross accounts.
         assertNull(sessions.validRefreshTokenFor("uid-2"))
 

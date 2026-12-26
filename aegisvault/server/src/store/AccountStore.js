@@ -72,6 +72,12 @@ CREATE TABLE IF NOT EXISTS user_avatars (
   updated_at  timestamptz NOT NULL DEFAULT now()
 )`;
 
+// RLS on, no policies: anon/authenticated PostgREST roles are denied
+// outright; the bridge's postgres/service_role connection (BYPASSRLS)
+// keeps full access. Firebase UIDs are not Supabase auth.uid() values,
+// so no auth-based policies are (or should be) defined on these tables.
+const ACCOUNT_RLS_DDL = 'ALTER TABLE vault_accounts ENABLE ROW LEVEL SECURITY';
+const SESSION_RLS_DDL = 'ALTER TABLE vault_sessions ENABLE ROW LEVEL SECURITY';
 const SESSION_INDEX_DDL =
   'CREATE INDEX IF NOT EXISTS vault_sessions_account_idx ON vault_sessions (account_id)';
 const SESSION_ACCESS_INDEX_DDL =
@@ -299,7 +305,7 @@ export function createMemoryAccountStore() {
   };
 }
 
-function createPostgresAccountStore(pool) {
+export function createPostgresAccountStore(pool) {
   let schemaReady = null;
   const ensureSchema = () => {
     schemaReady ??= (async () => {
