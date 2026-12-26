@@ -726,6 +726,85 @@ fun SettingsScreen(
 
         Spacer(Modifier.height(16.dp))
 
+        // --- streaming quality -------------------------------------------
+        SectionLabel("STREAMING")
+        NeumSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            elevation = 8.dp,
+        ) {
+            Column(Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Outlined.Speed,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Streaming quality",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.textPrimary,
+                        )
+                        Text(
+                            text = "Playback only — downloads always keep the original file.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textTertiary,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                QualityRow(
+                    label = "Video on Wi-Fi",
+                    options = com.aegisvault.app.data.prefs.SecureSettings.VIDEO_QUALITIES,
+                    display = { if (it == "auto") "Auto" else if (it == "original") "Original" else it + "p" },
+                    selected = state.videoQualityWifi,
+                    onPick = viewModel::setVideoQualityWifi,
+                )
+                QualityRow(
+                    label = "Video on mobile data",
+                    options = com.aegisvault.app.data.prefs.SecureSettings.VIDEO_QUALITIES,
+                    display = { if (it == "auto") "Auto" else if (it == "original") "Original" else it + "p" },
+                    selected = state.videoQualityMobile,
+                    onPick = viewModel::setVideoQualityMobile,
+                )
+                QualityRow(
+                    label = "Music on Wi-Fi",
+                    options = com.aegisvault.app.data.prefs.SecureSettings.MUSIC_QUALITIES,
+                    display = { if (it == "auto") "Auto" else if (it == "original") "Original" else it + " kbps" },
+                    selected = state.musicQualityWifi,
+                    onPick = viewModel::setMusicQualityWifi,
+                )
+                QualityRow(
+                    label = "Music on mobile data",
+                    options = com.aegisvault.app.data.prefs.SecureSettings.MUSIC_QUALITIES,
+                    display = { if (it == "auto") "Auto" else if (it == "original") "Original" else it + " kbps" },
+                    selected = state.musicQualityMobile,
+                    onPick = viewModel::setMusicQualityMobile,
+                )
+                HorizontalDivider(color = palette.shadow)
+                Spacer(Modifier.height(6.dp))
+                ToggleRow(
+                    icon = Icons.Outlined.CloudOff,
+                    title = "Data saver",
+                    subtitle = "Caps Auto streaming on mobile data (\u2248480p video, 96 kbps audio)",
+                    checked = state.dataSaver,
+                    onCheckedChange = viewModel::setDataSaver,
+                )
+                ToggleRow(
+                    icon = Icons.Outlined.Info,
+                    title = "Playback info",
+                    subtitle = "Show the current rendition in the players",
+                    checked = state.showPlaybackInfo,
+                    onCheckedChange = viewModel::setShowPlaybackInfo,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+
         // --- stealth & access -------------------------------------------
         SectionLabel("STEALTH & ACCESS")
         NeumSurface(
@@ -1090,6 +1169,40 @@ private fun ThemeSwatch(
 }
 
 @Composable
+/** One horizontally-scrolling ladder of streaming-quality choices. */
+@Composable
+private fun QualityRow(
+    label: String,
+    options: List<String>,
+    display: (String) -> String,
+    selected: String,
+    onPick: (String) -> Unit,
+) {
+    val palette = NeumTheme.colors
+    Text(
+        text = label,
+        style = MaterialTheme.typography.bodyMedium,
+        fontWeight = FontWeight.Medium,
+        color = palette.textPrimary,
+    )
+    Spacer(Modifier.height(6.dp))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        options.forEach { option ->
+            NeumChip(
+                label = display(option),
+                selected = selected == option,
+                onClick = { onPick(option) },
+            )
+        }
+    }
+    Spacer(Modifier.height(14.dp))
+}
+
 private fun ToggleRow(
     icon: ImageVector,
     title: String,

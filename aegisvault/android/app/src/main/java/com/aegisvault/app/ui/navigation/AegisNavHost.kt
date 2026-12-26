@@ -813,6 +813,8 @@ fun AegisNavHost(
                     onCycleSleepTimer = container.playback::cycleSleepTimer,
                     onSmartQueue = { scope.launch { container.playback.smartQueue() } },
                     onToggleLoopPoint = container.playback::toggleLoopPoint,
+                    onSelectAudioQuality = container.playback::selectAudioQuality,
+                    showPlaybackInfo = container.settings.state.value.showPlaybackInfo,
                     onRepeat = container.playback::cycleRepeat,
                     onSeek = container.playback::seekToFraction,
                     onDownload = {

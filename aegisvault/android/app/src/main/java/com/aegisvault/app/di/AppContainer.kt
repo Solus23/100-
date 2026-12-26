@@ -801,7 +801,23 @@ class AppContainer(context: Context) {
             positionProvider = { id -> settings.playbackPosition(id)?.positionMs ?: 0L },
             positionSaver = { id, pos, dur -> settings.savePlaybackPosition(id, pos, dur) },
             splitGroupOf = { item -> repository.splitGroupOf(item) },
+            musicQualityProvider = { settings.effectiveMusicQuality(isOnWifi()) },
+            musicQualitySaver = { quality ->
+                if (isOnWifi()) settings.setMusicQualityWifi(quality)
+                else settings.setMusicQualityMobile(quality)
+            },
+            dataSaverProvider = { settings.dataSaver },
         )
+    }
+
+    /** True on Wi-Fi/Ethernet; cellular and unknown count as mobile data. */
+    private fun isOnWifi(): Boolean {
+        val manager = appContext.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager ?: return true
+        val network = manager.activeNetwork ?: return true
+        val caps = manager.getNetworkCapabilities(network) ?: return true
+        return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
     }
 
     /**

@@ -48,6 +48,13 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         val transferLimitMb: Int = 0,
         /** Simultaneous uploads/downloads (1–10). */
         val transferConcurrency: Int = 3,
+        /** Streaming quality ladders (playback only; downloads stay original). */
+        val videoQualityWifi: String = "auto",
+        val videoQualityMobile: String = "auto",
+        val musicQualityWifi: String = "auto",
+        val musicQualityMobile: String = "auto",
+        val dataSaver: Boolean = false,
+        val showPlaybackInfo: Boolean = false,
         /** Log request lines (never the secret) for diagnosing connection trouble. */
         val verboseLogging: Boolean = false,
         val duressBusy: Boolean = false,
@@ -121,6 +128,12 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             chargingOnlyTransfers = settings.chargingOnlyTransfers,
             transferLimitMb = (settings.transferRateLimitBytesPerSecond / (1024L * 1024L)).toInt(),
             transferConcurrency = settings.transferConcurrency,
+            videoQualityWifi = settings.videoQualityWifi,
+            videoQualityMobile = settings.videoQualityMobile,
+            musicQualityWifi = settings.musicQualityWifi,
+            musicQualityMobile = settings.musicQualityMobile,
+            dataSaver = settings.dataSaver,
+            showPlaybackInfo = settings.showPlaybackInfo,
             verboseLogging = settings.verboseLogging,
             showAccountSignOut = container.authGateActive,
         )
@@ -433,6 +446,36 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     fun setWifiOnlyTransfers(enabled: Boolean) {
         settings.setWifiOnlyTransfers(enabled)
         _state.value = _state.value.copy(wifiOnlyTransfers = enabled)
+    }
+
+    fun setVideoQualityWifi(quality: String) {
+        settings.setVideoQualityWifi(quality)
+        _state.value = _state.value.copy(videoQualityWifi = quality)
+    }
+
+    fun setVideoQualityMobile(quality: String) {
+        settings.setVideoQualityMobile(quality)
+        _state.value = _state.value.copy(videoQualityMobile = quality)
+    }
+
+    fun setMusicQualityWifi(quality: String) {
+        settings.setMusicQualityWifi(quality)
+        _state.value = _state.value.copy(musicQualityWifi = quality)
+    }
+
+    fun setMusicQualityMobile(quality: String) {
+        settings.setMusicQualityMobile(quality)
+        _state.value = _state.value.copy(musicQualityMobile = quality)
+    }
+
+    fun setDataSaver(enabled: Boolean) {
+        settings.setDataSaver(enabled)
+        _state.value = _state.value.copy(dataSaver = enabled)
+    }
+
+    fun setShowPlaybackInfo(enabled: Boolean) {
+        settings.setShowPlaybackInfo(enabled)
+        _state.value = _state.value.copy(showPlaybackInfo = enabled)
     }
 
     fun setChargingOnlyTransfers(enabled: Boolean) {
