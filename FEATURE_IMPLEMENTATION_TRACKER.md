@@ -456,3 +456,36 @@ the same PR) against the live bridge:
   re-verification.
 - `AUTH_REQUIRED` unchanged (still pending runbook gates in
   `docs/AUTH_OWNER_MIGRATION.md`).
+
+
+## Master Upgrade (sections 1–19) — `arena/26202a43-100` @ `73ca4a9`
+
+Audit first: `docs/MASTER_UPGRADE_AUDIT.md` (§1, written before any code
+changes). Implementation CI-verified; device/live checks BLOCKED where
+noted (no device/emulator or owner credentials in the sandbox).
+
+| Area | Status | Evidence |
+|---|---|---|
+| §2 Frame steppers: in-flow band above a Compose transport (stock PlayerView controller disabled), real `Format.frameRate`, ≥48dp, paused-only | CI VERIFIED | `MediaViewerScreen.kt`; `FrameStepTest` (unit); device: PENDING |
+| §3 Security simplification: single vault-PIN prompt verified (wraps keys — retained by design); App Lock separate/optional; PIN-layering caption in Settings. No key/PIN deletion or re-wrap migration needed | CI VERIFIED (automated) | unlock/AppLock screens audited; crypto untouched |
+| §4 App Lock 60 s invitation bottom sheet (already implemented pre-upgrade: accumulator + eligibility + persisted once + Profile → Security) | CI VERIFIED (automated) | `AppLockInviteAccumulator`, `AppLockInviteSheet`; device: PENDING |
+| §5 Liquid Login default first-launch flow; legacy preview toggle migrated to always-on and removed from Settings; onboarding → Liquid ordering preserved; renewal race fixes untouched | CI VERIFIED (automated) | `SecureSettings` migration; AppContainer/NavHost expressions unchanged; device: PENDING |
+| §6 Premium Liquid Login (pre-existing) + official Google G vector drawable replacing hand-drawn Canvas arcs | CI VERIFIED | `res/drawable/ic_google_g.xml`; auth flow unchanged |
+| §7 Onboarding pager (pre-existing: parallax, progress, Skip/Back/Get Started, replay from Settings, persisted completion, reduced motion) | CI VERIFIED (automated) | `TeleVaultIntroScreen.kt`; final label aligned to spec |
+| §8 Avatar system: 76,441,190,400 indexed combinations, 10 Canvas styles, studio (randomise/favourites/custom photo/export), per-account sync `GET/PUT /auth/avatar`, compact JSON config | CI VERIFIED | `AvatarConfigTest` (count/round-trip/clamp/random); device: PENDING |
+| §9 Video quality ladder (Auto/144p…2160p/Original) over *actual* stream tracks only; position/audio/subs preserved; persisted per network | CI VERIFIED (automated) | track-override merge in both selectors; quality chip hidden for single-track streams |
+| §10 Music quality ladder (Auto/48…320 kbps/Original) over actual renditions; measured-bitrate labels only | CI VERIFIED (automated) | `PlaybackController.selectAudioQuality`; NowPlaying panel |
+| §11 Adaptive Auto: Media3 adaptive selection + Data-Saver caps (480p/96 kbps on mobile); anti-flap handled by ExoPlayer's bandwidth-aware selector | CI VERIFIED (automated) | honest scope: single-track progressive streams have one rendition |
+| §12 Settings → Streaming Quality (per-network video/music, Data Saver, playback info); downloads unaffected (always original) | CI VERIFIED (automated) | `SecureSettings` ladders + Settings section |
+| §13 Encrypted adaptive pipeline: variant/job metadata + authenticated manifest + worker lifecycle. Server FFmpeg transcoding **not** claimed: the bridge holds only E2E ciphertext (no keys server-side) — renditions must be client-generated encrypted items or a non-E2E deployment | CI VERIFIED (metadata/jobs); transcoding BLOCKED by architecture | `/media` routes; `mediaWorker` honest terminal states; 7 new server tests |
+| §14 Idempotent additive PG migrations (`user_avatars`, `vault_item_variants`, `media_processing_jobs`; tables before indexes; no drops) | CI VERIFIED | real-PG CI (246 pass, skipped 0 assertion); fresh + existing DB paths |
+| §15 `AUTH_REQUIRED` unchanged (still NOT READY per `docs/AUTH_OWNER_MIGRATION.md` gates) | UNCHANGED | no auth weakening; no embedded tokens |
+| §16 Performance: APK 33,390,987 B → 33,539,357 B (+0.44%); Canvas avatars render on demand; no new permissions/deps | CI VERIFIED | apk-latest asset updated 2026-12-26T14:49:19Z |
+
+- Backend CI `51962806784` success (246 pass / 0 fail / real-PG
+  assertion); Android CI `51963268035` success (`testDebugUnitTest` +
+  `assembleDebug`). Render deploy NOT performed (branch is not the
+  deployment branch; PR opened for owner review per §18).
+- Blocked (owner/device only): on-device visual QA of player/avatar/
+  Liquid changes, live Google sign-in, authenticated vault smoke,
+  Render redeploy + migration log check, §15 AUTH_REQUIRED gates.
