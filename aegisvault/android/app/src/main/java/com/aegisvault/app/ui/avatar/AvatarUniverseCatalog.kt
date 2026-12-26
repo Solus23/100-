@@ -149,7 +149,7 @@ private val HUE_FAMILIES = listOf(
  * A preset recolours tintable backgrounds/frames/effects only — the base
  * artwork itself is never recoloured.
  */
-val COLOR_PRESETS: List<ColorPreset> = run {
+val UNIVERSE_COLOR_PRESETS: List<ColorPreset> = run {
     val variants = listOf(
         Triple("Deep", 26f, 1.00f),
         Triple("Dark", 16f, 0.90f),
@@ -189,7 +189,7 @@ val COLOR_PRESETS: List<ColorPreset> = run {
  * colour backgrounds); photographic backgrounds arrive via asset packs
  * using the same [BackgroundDef] record with an image kind later.
  */
-val BACKGROUNDS: List<BackgroundDef> = run {
+val UNIVERSE_BACKGROUNDS: List<BackgroundDef> = run {
     val styles = listOf(
         BackgroundKind.VERTICAL to "Vertical",
         BackgroundKind.DIAGONAL to "Diagonal",
@@ -244,7 +244,7 @@ val BACKGROUNDS: List<BackgroundDef> = run {
  * rendered as parameterized gradient strokes (colour preset may retint).
  * Photographic/ornate image frames arrive via asset packs later.
  */
-val FRAMES: List<FrameDef> = run {
+val UNIVERSE_FRAMES: List<FrameDef> = run {
     data class Material(val name: String, val a: Long, val b: Long, val category: String)
     val materials = listOf(
         Material("Gold", 0xFFFFE9A3L, 0xFFB8860BL, "gold"),
@@ -294,7 +294,7 @@ val FRAMES: List<FrameDef> = run {
  * [EffectDef.animatedCapable] marks types whose animated variants are
  * planned for surfaces that support them.
  */
-val EFFECTS: List<EffectDef> = run {
+val UNIVERSE_EFFECTS: List<EffectDef> = run {
     val intensities = listOf(0.35f, 0.55f, 0.75f, 1.0f)
     val intensityNames = listOf("Whisper", "Soft", "Vivid", "Full")
     val scales = listOf(0.7f, 1.15f)
@@ -323,10 +323,10 @@ val EFFECTS: List<EffectDef> = run {
 /** Resolved catalogs used by validation/randomisation (bundled-only stage 1). */
 object AvatarCatalogs {
     val bases: List<BaseAvatarAsset> get() = BUNDLED_BASE_AVATARS
-    val backgrounds: List<BackgroundDef> get() = BACKGROUNDS
-    val frames: List<FrameDef> get() = FRAMES
-    val colors: List<ColorPreset> get() = COLOR_PRESETS
-    val effects: List<EffectDef> get() = EFFECTS
+    val backgrounds: List<BackgroundDef> get() = UNIVERSE_BACKGROUNDS
+    val frames: List<FrameDef> get() = UNIVERSE_FRAMES
+    val colors: List<ColorPreset> get() = UNIVERSE_COLOR_PRESETS
+    val effects: List<EffectDef> get() = UNIVERSE_EFFECTS
 
     fun base(id: String?): BaseAvatarAsset? = bases.firstOrNull { it.id == id }
     fun background(id: String?): BackgroundDef? = backgrounds.firstOrNull { it.id == id }
@@ -359,6 +359,6 @@ object AvatarUniverseCounts {
 
     /** Installed combinations (bases × backgrounds × frames × colours × (effects + none)). */
     fun actualCombinations(): Long =
-        AvatarCatalogs.bases.size.toLong() * BACKGROUNDS.size * FRAMES.size *
-            COLOR_PRESETS.size * (EFFECTS.size + 1L)
+        AvatarCatalogs.bases.size.toLong() * UNIVERSE_BACKGROUNDS.size * UNIVERSE_FRAMES.size *
+            UNIVERSE_COLOR_PRESETS.size * (UNIVERSE_EFFECTS.size + 1L)
 }

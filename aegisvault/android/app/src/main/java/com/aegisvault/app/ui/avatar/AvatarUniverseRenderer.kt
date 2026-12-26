@@ -119,7 +119,7 @@ fun UniverseAvatar(
             preset != null && background.tintable -> preset.colors.map { it.toComposeColor() }
             else -> background.colors.map { it.toComposeColor() }
         }
-        if (bgColors != null) {
+        if (bgColors != null && background != null) {
             val brush = when (background.kind) {
                 BackgroundKind.RADIAL -> Brush.radialGradient(bgColors)
                 BackgroundKind.DIAGONAL -> Brush.linearGradient(

@@ -47,23 +47,23 @@ class AvatarUniverseCatalogTest {
 
     @Test
     fun `parameterized catalogs meet targets with unique stable ids`() {
-        assertEquals(320, BACKGROUNDS.size)
-        assertEquals(320, FRAMES.size)
-        assertEquals(160, COLOR_PRESETS.size)
-        assertEquals(600, EFFECTS.size)
+        assertEquals(320, UNIVERSE_BACKGROUNDS.size)
+        assertEquals(320, UNIVERSE_FRAMES.size)
+        assertEquals(160, UNIVERSE_COLOR_PRESETS.size)
+        assertEquals(600, UNIVERSE_EFFECTS.size)
         listOf(
-            BACKGROUNDS.map { it.id },
-            FRAMES.map { it.id },
-            COLOR_PRESETS.map { it.id },
-            EFFECTS.map { it.id },
+            UNIVERSE_BACKGROUNDS.map { it.id },
+            UNIVERSE_FRAMES.map { it.id },
+            UNIVERSE_COLOR_PRESETS.map { it.id },
+            UNIVERSE_EFFECTS.map { it.id },
         ).forEach { ids -> assertEquals(ids.size, ids.distinct().size) }
-        assertEquals("background_001", BACKGROUNDS.first().id)
-        assertEquals("frame_001", FRAMES.first().id)
-        assertEquals("color_001", COLOR_PRESETS.first().id)
-        assertEquals("effect_001", EFFECTS.first().id)
-        assertTrue(BACKGROUNDS.all { it.colors.size == 3 || it.kind == BackgroundKind.TRANSPARENT })
-        assertTrue(FRAMES.all { it.widthFraction in 0.01f..0.10f })
-        assertTrue(EFFECTS.all { it.intensity in 0.3f..1.0f })
+        assertEquals("background_001", UNIVERSE_BACKGROUNDS.first().id)
+        assertEquals("frame_001", UNIVERSE_FRAMES.first().id)
+        assertEquals("color_001", UNIVERSE_COLOR_PRESETS.first().id)
+        assertEquals("effect_001", UNIVERSE_EFFECTS.first().id)
+        assertTrue(UNIVERSE_BACKGROUNDS.all { it.colors.size == 3 || it.kind == BackgroundKind.TRANSPARENT })
+        assertTrue(UNIVERSE_FRAMES.all { it.widthFraction in 0.01f..0.10f })
+        assertTrue(UNIVERSE_EFFECTS.all { it.intensity in 0.3f..1.0f })
     }
 
     @Test
@@ -100,7 +100,7 @@ class AvatarUniverseCatalogTest {
         ).normalized()
         assertEquals(BUNDLED_BASE_AVATARS.first().id, cfg.baseAvatarId)
         assertEquals("background_007", cfg.backgroundId)
-        assertEquals(FRAMES.first().id, cfg.frameId)
+        assertEquals(UNIVERSE_FRAMES.first().id, cfg.frameId)
         assertNull(cfg.colorPresetId)
         assertEquals("effect_010", cfg.effectId)
         assertNotNull(AvatarCatalogs.base(cfg.baseAvatarId))

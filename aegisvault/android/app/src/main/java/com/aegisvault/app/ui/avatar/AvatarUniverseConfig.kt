@@ -33,8 +33,8 @@ data class AvatarUniverseConfig(
         return copy(
             version = 2,
             baseAvatarId = if (AvatarCatalogs.base(baseAvatarId) != null) baseAvatarId else bases.first().id,
-            backgroundId = if (AvatarCatalogs.background(backgroundId) != null) backgroundId else BACKGROUNDS.first().id,
-            frameId = if (AvatarCatalogs.frame(frameId) != null) frameId else FRAMES.first().id,
+            backgroundId = if (AvatarCatalogs.background(backgroundId) != null) backgroundId else UNIVERSE_BACKGROUNDS.first().id,
+            frameId = if (AvatarCatalogs.frame(frameId) != null) frameId else UNIVERSE_FRAMES.first().id,
             colorPresetId = colorPresetId?.takeIf { AvatarCatalogs.color(it) != null },
             effectId = effectId?.takeIf { AvatarCatalogs.effect(it) != null },
         )
@@ -66,21 +66,21 @@ data class AvatarUniverseConfig(
     ): AvatarUniverseConfig =
         copy(
             baseAvatarId = if (UniverseComponent.BASE in locks) baseAvatarId else AvatarCatalogs.bases.random(random).id,
-            backgroundId = if (UniverseComponent.BACKGROUND in locks) backgroundId else BACKGROUNDS.random(random).id,
-            frameId = if (UniverseComponent.FRAME in locks) frameId else FRAMES.random(random).id,
+            backgroundId = if (UniverseComponent.BACKGROUND in locks) backgroundId else UNIVERSE_BACKGROUNDS.random(random).id,
+            frameId = if (UniverseComponent.FRAME in locks) frameId else UNIVERSE_FRAMES.random(random).id,
             colorPresetId = if (UniverseComponent.COLOR in locks) {
                 colorPresetId
             } else if (random.nextInt(5) == 0) {
                 null
             } else {
-                COLOR_PRESETS.random(random).id
+                UNIVERSE_COLOR_PRESETS.random(random).id
             },
             effectId = if (UniverseComponent.EFFECT in locks) {
                 effectId
             } else if (random.nextInt(6) == 0) {
                 null
             } else {
-                EFFECTS.random(random).id
+                UNIVERSE_EFFECTS.random(random).id
             },
             effectEnabled = if (UniverseComponent.EFFECT in locks) effectEnabled else true,
         ).normalized()
@@ -89,8 +89,8 @@ data class AvatarUniverseConfig(
         /** First-run default: first bundled base, first background/frame, no preset/effect. */
         fun default(): AvatarUniverseConfig = AvatarUniverseConfig(
             baseAvatarId = BUNDLED_BASE_AVATARS.first().id,
-            backgroundId = BACKGROUNDS.first().id,
-            frameId = FRAMES.first().id,
+            backgroundId = UNIVERSE_BACKGROUNDS.first().id,
+            frameId = UNIVERSE_FRAMES.first().id,
         )
 
         private fun quoted(s: String): String = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
@@ -137,8 +137,8 @@ data class AvatarUniverseConfig(
             if (int("uv", 0) != 2) return null
             return AvatarUniverseConfig(
                 baseAvatarId = str("base") ?: BUNDLED_BASE_AVATARS.first().id,
-                backgroundId = str("bg") ?: BACKGROUNDS.first().id,
-                frameId = str("fr") ?: FRAMES.first().id,
+                backgroundId = str("bg") ?: UNIVERSE_BACKGROUNDS.first().id,
+                frameId = str("fr") ?: UNIVERSE_FRAMES.first().id,
                 colorPresetId = str("cp"),
                 effectId = str("fx"),
                 effectEnabled = int("fxOn", 1) != 0,

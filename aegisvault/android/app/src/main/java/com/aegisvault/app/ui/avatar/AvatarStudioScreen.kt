@@ -236,8 +236,8 @@ fun AvatarStudioScreen(
             )
         }
         Text(
-            text = "${AvatarCatalogs.bases.size} images · ${BACKGROUNDS.size} backgrounds · " +
-                "${FRAMES.size} frames · ${COLOR_PRESETS.size} colours · ${EFFECTS.size} effects",
+            text = "${AvatarCatalogs.bases.size} images · ${UNIVERSE_BACKGROUNDS.size} backgrounds · " +
+                "${UNIVERSE_FRAMES.size} frames · ${UNIVERSE_COLOR_PRESETS.size} colours · ${UNIVERSE_EFFECTS.size} effects",
             style = MaterialTheme.typography.labelMedium,
             color = palette.textSecondary,
             modifier = Modifier.padding(horizontal = 20.dp),
@@ -718,7 +718,7 @@ private fun BackgroundsTab(effective: AvatarUniverseConfig, onSelect: (Backgroun
         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 20.dp, vertical = 4.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        items(BACKGROUNDS, key = { it.id }) { bg ->
+        items(UNIVERSE_BACKGROUNDS, key = { it.id }) { bg ->
             val selected = effective.backgroundId == bg.id
             Column {
                 Box(
@@ -755,7 +755,7 @@ private fun FramesTab(effective: AvatarUniverseConfig, onSelect: (FrameDef) -> U
         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 20.dp, vertical = 4.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        items(FRAMES, key = { it.id }) { frame ->
+        items(UNIVERSE_FRAMES, key = { it.id }) { frame ->
             val selected = effective.frameId == frame.id
             Column {
                 Box(
@@ -818,7 +818,7 @@ private fun ColorsTab(effective: AvatarUniverseConfig, onSelect: (ColorPreset?) 
                 Text("No preset", style = MaterialTheme.typography.labelSmall, color = NeumTheme.colors.textSecondary)
             }
         }
-        items(COLOR_PRESETS, key = { it.id }) { preset ->
+        items(UNIVERSE_COLOR_PRESETS, key = { it.id }) { preset ->
             val selected = effective.colorPresetId == preset.id
             Column {
                 Box(
@@ -878,7 +878,7 @@ private fun EffectsTab(effective: AvatarUniverseConfig, onSelect: (String?) -> U
                 Text("No effects", style = MaterialTheme.typography.labelSmall, color = NeumTheme.colors.textSecondary)
             }
         }
-        items(EFFECTS, key = { it.id }) { effect ->
+        items(UNIVERSE_EFFECTS, key = { it.id }) { effect ->
             val selected = effective.effectEnabled && effective.effectId == effect.id
             Column {
                 Box(
@@ -1031,8 +1031,8 @@ private fun PacksTab() {
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Installed: ${AvatarCatalogs.bases.size} images, ${BACKGROUNDS.size} backgrounds, ${FRAMES.size} frames, " +
-                        "${COLOR_PRESETS.size} colours, ${EFFECTS.size} effects. " +
+                    "Installed: ${AvatarCatalogs.bases.size} images, ${UNIVERSE_BACKGROUNDS.size} backgrounds, ${UNIVERSE_FRAMES.size} frames, " +
+                        "${UNIVERSE_COLOR_PRESETS.size} colours, ${UNIVERSE_EFFECTS.size} effects. " +
                         "Selected avatars are IDs only and survive cache clears.",
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.textTertiary,
