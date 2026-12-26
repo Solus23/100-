@@ -317,6 +317,8 @@ export function createPostgresAccountStore(pool) {
       await pool.query(SESSION_INDEX_DDL);
       await pool.query(SESSION_ACCESS_INDEX_DDL);
       await pool.query(SESSION_REFRESH_INDEX_DDL);
+      await pool.query(ACCOUNT_RLS_DDL);
+      await pool.query(SESSION_RLS_DDL);
     })();
     return schemaReady;
   };
