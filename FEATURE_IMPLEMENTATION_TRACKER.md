@@ -551,3 +551,54 @@ real-PG RLS test, 0 skipped locally via embedded PostgreSQL too);
 Android/APK `51968472763`+`51968479565` success. Device fresh-install
 authenticated check still PENDING (no device/emulator or owner
 credentials in sandbox) — not claimed verified.
+
+### Fresh-install "Bearer secret rejected" trace (`b76936a`)
+
+Exact-string search: no backend or HEAD-client literal "Bearer secret
+rejected" exists. At `49ef246` the Android connection status titled
+HTTP 401 `Unauthorized` as "Secret rejected" (`SettingsScreen.kt:379`,
+`VaultScreen.kt:717`) over the deployed backend's 401 (`Invalid vault
+API secret`, `middleware/auth.js:18`, via `sessionAuth.js` transitional
+fallthrough on `GET /health?deep=1`). At `49ef246` the probe presented
+ONLY the legacy secret and `vaultBearer()` fell back to it whenever no
+session was stored — on a fresh install that is blank or stale, so the
+probe/vault calls 401. Credential type presented then: legacy secret
+(never a session token, because none was ever established).
+
+Why no session was ever established (live evidence 2026-12-26):
+`vault_accounts`=0 and `vault_sessions`=0 on the active project
+`chhttgriyauqlracclkm` (staging `remwktlkrrrctoqffikz` is INACTIVE), while
+`vault_items`=10 — the vault works via the legacy path, but no
+Firebase→backend exchange has ever succeeded. Android project is
+`televault-2505e` (google-services.json), matching the blueprint value;
+the live Render service tracks `arena/6a310c89-100` whose root
+`render.yaml` lacked `FIREBASE_PROJECT_ID`, so `/auth/session` answers
+501 `AUTH_NOT_CONFIGURED` (verifier null, `app.js:108`) and fresh
+installs can never obtain a session. Sandbox egress to Render is
+blocked (fetch_page GET /ping OK at 15:44Z; POST probe inconclusive),
+so the Render env value itself is UNVERIFIED from here — confirm in the
+dashboard. Deployed backend `0ca7234` already contains `7e4413f` +
+`ac98918` and transitional dual-accept: setting
+`FIREBASE_PROJECT_ID=televault-2505e` + redeploy makes exchange work
+even before PR #14 merges.
+
+Fixes in `b76936a` (client): `vaultBearer()` extracted to pure
+`selectVaultBearer()` — verified Firebase user with no stored session
+sends EMPTY header (authenticator exchanges/refreshes, retries once),
+never the legacy secret; stored session presented even if just expired;
+legacy secret only with no verified identity. Probe already renews on
+demand at HEAD and HEAD titles 401 "Sign-in rejected". Transitional
+401 wording neutralised ("rejected your sign-in or secret"). Regression
+tests: `VaultBearerSelectionTest` (fresh-install/no-session, expired
+session, blank token, legacy-only), restore-without-session exchange
+test, server test pinning exact 401 surface + valid-session acceptance.
+`AUTH_REQUIRED` unchanged (false); no secrets embedded; keys untouched.
+
+CI `b76936a`: backend `51969477429`+`51969481901` success; Android/APK
+`51969477455`+`51969481898` success. PR #14 still OPEN/unmerged —
+Render redeploy required only for PR #14 server code; the
+`FIREBASE_PROJECT_ID` env var must be present regardless (dashboard or
+blueprint sync after merge). Device verification PENDING: reinstall
+asset from `b76936a`, sign in with Google/verified email, confirm
+`/health`, upload/download/stream succeed and `vault_accounts` gains a
+row. Not claimed fixed until then.
