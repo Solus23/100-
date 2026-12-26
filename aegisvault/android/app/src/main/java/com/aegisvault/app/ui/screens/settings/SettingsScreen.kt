@@ -23,6 +23,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.BugReport
@@ -519,6 +521,15 @@ fun SettingsScreen(
                             )
                         }
                     }
+                    // The vault PIN and App Lock are different layers: this one
+                    // wraps the encryption keys; App Lock is an optional,
+                    // separate entry gate. Say so where users change it.
+                    Text(
+                        text = "The vault PIN wraps your encryption keys. App Lock is a separate, optional lock \u2014 changing one never changes the other.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textTertiary,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                     Spacer(Modifier.height(10.dp))
                     NeumButton(
                         text = "Update PIN",
@@ -1168,7 +1179,6 @@ private fun ThemeSwatch(
     }
 }
 
-@Composable
 /** One horizontally-scrolling ladder of streaming-quality choices. */
 @Composable
 private fun QualityRow(
@@ -1203,6 +1213,7 @@ private fun QualityRow(
     Spacer(Modifier.height(14.dp))
 }
 
+@Composable
 private fun ToggleRow(
     icon: ImageVector,
     title: String,

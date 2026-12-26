@@ -37,7 +37,7 @@ fun VaultAvatar(config: AvatarConfig, modifier: Modifier = Modifier) {
 fun renderAvatarBitmap(config: AvatarConfig, px: Int = 1024): Bitmap {
     val bitmap = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
     val androidCanvas = android.graphics.Canvas(bitmap)
-    val scope = androidx.compose.ui.graphics.CanvasDrawScope()
+    val scope = androidx.compose.ui.graphics.drawscope.CanvasDrawScope()
     scope.draw(
         density = androidx.compose.ui.unit.Density(1f),
         layoutDirection = androidx.compose.ui.unit.LayoutDirection.Ltr,

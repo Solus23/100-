@@ -582,6 +582,7 @@ fun AegisNavHost(
                     }
                 }
 
+                val vaultAvatarContext = androidx.compose.ui.platform.LocalContext.current
                 VaultScreen(
                     viewModel = vaultViewModel,
                     downloads = downloads,
@@ -606,7 +607,7 @@ fun AegisNavHost(
                     },
                     avatarCustom = remember(container.settings.state.value.avatarCustom) {
                         if (container.settings.state.value.avatarCustom) {
-                            AvatarStore.loadCustomBitmap(androidx.compose.ui.platform.LocalContext.current)
+                            AvatarStore.loadCustomBitmap(vaultAvatarContext)
                         } else {
                             null
                         }

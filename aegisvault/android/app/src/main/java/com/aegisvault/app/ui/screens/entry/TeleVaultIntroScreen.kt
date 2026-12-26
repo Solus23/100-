@@ -394,7 +394,7 @@ private fun OnboardingControls(
             modifier = Modifier.weight(1f),
         )
         PrimaryActionButton(
-            text = if (currentPage == INTRO_PAGES.lastIndex) "Open TeleVault" else "Continue",
+            text = if (currentPage == INTRO_PAGES.lastIndex) "Get Started" else "Continue",
             onClick = onContinue,
             modifier = Modifier.widthIn(min = 136.dp),
         )

@@ -730,6 +730,8 @@ private fun ExoVideoSurface(
         }
     }
 
+    // (frameStepMsForRate is a top-level pure function below for unit tests.)
+
     // --- video quality helpers ---
 
     fun videoTrackCandidates(): List<Pair<androidx.media3.common.Tracks.Group, Int>> =
@@ -801,7 +803,7 @@ private fun ExoVideoSurface(
         val selected = currentSelection(androidx.media3.common.C.TRACK_TYPE_VIDEO)
             ?: videoTrackCandidates().firstOrNull()
         val fps = selected?.let { (g, i) -> g.getTrackFormat(i).frameRate } ?: 0f
-        return if (fps > 0f) (1000f / fps).roundToLong().coerceIn(4L, 200L) else 33L
+        return frameStepMsForRate(fps)
     }
 
     fun selectAudioTrack(group: androidx.media3.common.Tracks.Group, index: Int) {
@@ -1416,6 +1418,11 @@ private fun ExoVideoSurface(
 }
 
 /** m:ss (or h:mm:ss) for the transport time readout. */
+/** One frame in ms at [fps] (23.976\u219242, 25\u219240, 30\u219233, 50\u219220, 60\u219217);
+ *  33 ms fallback when the container reports no rate. Pure + testable. */
+internal fun frameStepMsForRate(fps: Float): Long =
+    if (fps > 0f) (1000f / fps).roundToLong().coerceIn(4L, 200L) else 33L
+
 private fun formatPlayTime(ms: Long): String {
     val totalSeconds = ms.coerceAtLeast(0L) / 1000L
     val hours = totalSeconds / 3600
