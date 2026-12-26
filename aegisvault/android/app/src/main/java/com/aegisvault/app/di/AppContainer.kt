@@ -155,6 +155,21 @@ class AppContainer(context: Context) {
     }
 
     /**
+     * True when this install holds any credential the bridge will accept:
+     * a stored backend session (fresh Google sign-in on a new phone) or the
+     * legacy shared secret. Fresh-install UI that used to key off the secret
+     * alone (connection probe, "server set up" checks, the existing-vault
+     * setup guard) must ask here instead, or a signed-in phone with no
+     * secret typed yet reads as unconfigured — and the setup guard reads as
+     * "no vault on the server", which is how a replacement master key got
+     * minted over an existing vault.
+     */
+    fun hasUsableCredential(): Boolean = probeToken(
+        authSessions.storedBackendAccessToken() ?: authSessions.validAccessToken(),
+        settings.apiSecret,
+    ) != null
+
+    /**
      * True when the liquid sign-in gate stands in front of vault unlock.
      * Liquid Login is the default first-launch flow (the preview toggle
      * was removed and legacy values migrate to true in SecureSettings);
@@ -691,13 +706,19 @@ class AppContainer(context: Context) {
         // leaving the status stuck at Checking, which in turn suppresses
         // every later auto-probe (the Vault screen skips while Checking).
         // The per-call timeout below bounds the wait itself.
-        val secret = settings.apiSecret
-        if (secret.isBlank()) {
-            return@withContext ConnectionStatus.Broken("No secret saved yet. Add it in Settings.")
-        }
-        if (secret.any { it.code < 0x20 || it.code > 0x7E }) {
+        // Session-first, like every vault call (see vaultBearer): a fresh
+        // install that just signed in with Google has a backend session but
+        // no legacy secret yet, and the probe must not report that as a
+        // broken token. The legacy secret remains the fallback credential.
+        val token = probeToken(
+            authSessions.storedBackendAccessToken() ?: authSessions.validAccessToken(),
+            settings.apiSecret,
+        ) ?: return@withContext ConnectionStatus.Broken(
+            "No sign-in or secret on this phone yet. Sign in, or add the server secret in Settings.",
+        )
+        if (token.any { it.code < 0x20 || it.code > 0x7E }) {
             return@withContext ConnectionStatus.Broken(
-                "The secret contains characters that can't be sent. Use plain ASCII only.",
+                "The credential contains characters that can't be sent. Use plain ASCII only.",
             )
         }
         val started = System.currentTimeMillis()
@@ -705,7 +726,7 @@ class AppContainer(context: Context) {
         runCatching {
             val request = okhttp3.Request.Builder()
                 .url(url)
-                .header("Authorization", "Bearer $secret")
+                .header("Authorization", "Bearer $token")
                 .get()
                 .build()
             val call = httpClient.newCall(request)
@@ -854,6 +875,17 @@ class AppContainer(context: Context) {
         const val HISTORY_KEEP = 100
     }
 }
+
+/**
+ * Credential a connection probe (or configured-check) should present:
+ * the backend session token when this install has one, else the legacy
+ * shared secret, else null. Blank values never count as a credential —
+ * presenting `Bearer ` is what produced the raw server 401 that read as
+ * an API-token mismatch on fresh installs. Pure so the fresh-install
+ * cases are unit-testable without a device.
+ */
+internal fun probeToken(sessionToken: String?, secret: String): String? =
+    sessionToken?.takeIf { it.isNotBlank() } ?: secret.takeIf { it.isNotBlank() }
 
 /**
  * Health of the bridge, as established by the last `/health?deep=1` probe.

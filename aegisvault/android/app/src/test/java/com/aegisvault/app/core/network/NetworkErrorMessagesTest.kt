@@ -44,6 +44,8 @@ class NetworkErrorMessagesTest {
     fun `platform error pages become plain language`() {
         assertTrue(httpFailureMessage(503, "HTTP 503").contains("starting up"))
         assertTrue(httpFailureMessage(401, "HTTP 401").contains("secret"))
+        assertTrue(httpFailureMessage(401, "HTTP 401").contains("rejected your sign-in"))
+        assertTrue(httpFailureMessage(403, "HTTP 403").contains("rejected your sign-in"))
         assertTrue(httpFailureMessage(413, "HTTP 413").contains("larger"))
     }
 

@@ -553,9 +553,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             }
             updateSecret(typed)
         }
-        if (settings.apiSecret.isBlank()) {
+        if (!container.hasUsableCredential()) {
             container.connectionStatus.value = ConnectionStatus.Broken(
-                "No secret saved yet. Paste it into the token box, then tap Test connection.",
+                "No sign-in or secret on this phone yet. Sign in with Google, or paste the " +
+                    "server secret into the token box, then tap Test connection.",
             )
             return false
         }

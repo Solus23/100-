@@ -147,10 +147,12 @@ class MasterKeyBackupService(
         val response = fetch()
         if (!response.isSuccessful) {
             return@withContext ApiResult.Failure(
-                message = if (response.code() == 404) {
-                    missingMessage
-                } else {
-                    "The server returned HTTP ${response.code()}."
+                message = when {
+                    response.code() == 404 -> missingMessage
+                    response.code() == 401 || response.code() == 403 ->
+                        "The server rejected your sign-in. Sign in again, or re-enter " +
+                            "the server secret in Settings."
+                    else -> "The server returned HTTP ${response.code()}."
                 },
                 status = response.code(),
             )

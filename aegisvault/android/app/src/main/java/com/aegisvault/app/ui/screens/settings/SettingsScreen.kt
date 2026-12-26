@@ -376,7 +376,7 @@ fun SettingsScreen(
                     val (label, pillColor) = when (val c = connection) {
                         is ConnectionStatus.Online -> "Online" to palette.success
                         ConnectionStatus.Checking -> "Checking" to palette.textTertiary
-                        ConnectionStatus.Unauthorized -> "Secret rejected" to palette.danger
+                        ConnectionStatus.Unauthorized -> "Sign-in rejected" to palette.danger
                         is ConnectionStatus.Broken -> "Problem" to palette.danger
                         ConnectionStatus.Unknown -> "Not tested" to palette.textTertiary
                     }
@@ -397,7 +397,7 @@ fun SettingsScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         ConnectionStatus.Unauthorized -> Text(
-                            text = "Check the API secret",
+                            text = "Check your sign-in or API secret",
                             style = MaterialTheme.typography.labelSmall,
                             color = palette.danger,
                         )

@@ -45,7 +45,7 @@ inline fun <T, R> Response<T>.toApiResult(transform: (T) -> R): ApiResult<R> {
  * message; this only fills the gap so the UI never shows a bare status line.
  */
 fun httpFailureMessage(status: Int, fallback: String): String = when (status) {
-    401, 403 -> "The secret was rejected. Check it in Settings."
+    401, 403 -> "The server rejected your sign-in or secret. Sign in again, or check the secret in Settings."
     404 -> "The server has no such route. Check the server address in Settings."
     408, 504 -> "The server took too long to answer. It may be waking up — try again."
     413 -> "That file is larger than the server accepts."

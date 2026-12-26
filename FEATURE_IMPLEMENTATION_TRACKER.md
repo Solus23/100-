@@ -489,3 +489,28 @@ noted (no device/emulator or owner credentials in the sandbox).
 - Blocked (owner/device only): on-device visual QA of player/avatar/
   Liquid changes, live Google sign-in, authenticated vault smoke,
   Render redeploy + migration log check, §15 AUTH_REQUIRED gates.
+
+## Fresh-install token error fix (2026-12-26)
+
+Report: complete uninstall + latest APK → app reports an API-token error.
+Audit found no literal token-mismatch string; the failing credential was
+the **legacy vault secret**, demanded by paths that ignored the backend
+session a fresh Google sign-in had just stored (uninstall wipes
+EncryptedSharedPreferences/Keystore, so no secret/session survives).
+
+| Area | Status | Evidence |
+|---|---|---|
+| `probeConnection()` session-first (was secret-only → "No secret saved yet"/"Secret rejected" after Google sign-in) | CI VERIFIED (automated) | `AppContainer.probeToken` + `ProbeTokenTest` |
+| Setup guard `probeExistingVault()` session-aware (blank secret returned UNKNOWN → guard bypassed → new-key-over-vault risk) | CI VERIFIED (automated) | `UnlockViewModel`; `hasUsableCredential()` |
+| Settings test + Vault "server configured" accept a stored session | CI VERIFIED (automated) | `SettingsViewModel`, `VaultScreen` |
+| 401/403 mapped to sign-in-vs-secret wording; no raw server token text, no token values logged | CI VERIFIED | `ApiResult.httpFailureMessage`, `MasterKeyBackupService`, `NetworkErrorMessagesTest` |
+
+- No server change; `AUTH_REQUIRED` unchanged (false). No keys, envelopes,
+  Telegram config, or accounts touched. Master key remains recoverable via
+  the existing server envelope (vault PIN wrap / recovery key) — restore
+  path unchanged.
+- Device fresh-install verification PENDING (no device/emulator in
+  sandbox): uninstall → install → Google sign-in → restore with vault PIN
+  → existing files open. APK-vs-backend skew note: PR #14 (Master) still
+  open — deployed backend lacks `/auth/avatar`/media-variant routes
+  (best-effort/fail-closed in the app); merging PR #14 deploys them.
