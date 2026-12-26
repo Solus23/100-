@@ -160,26 +160,12 @@ class AppContainer(context: Context) {
      * installed, or vault calls 401 until the deploy lands (no data is
      * affected by a 401 — files and keys are untouched).
      */
-    fun vaultBearer(): String {
-        if (authProvider.kind == com.aegisvault.app.auth.ProviderKind.FIREBASE) {
-            // Present the stored backend session token even when it has
-            // just expired: the OkHttp authenticator then renews
-            // single-flight and retries the call once on a 401. The old
-            // behaviour (valid-token-or-legacy-secret) silently swapped an
-            // expired session for the legacy secret — invisible while
-            // AUTH_REQUIRED=false, a hard 401 on every vault call after
-            // the migration flip, with no renewal path anywhere.
-            sessionTokenForVerifiedUser()?.let { return "Bearer $it" }
-            // Verified Firebase identity but no stored backend session yet
-            // (fresh-install exchange in flight, or a transient exchange
-            // failure at sign-in): never substitute the legacy secret for
-            // the account session. The empty header makes the server 401,
-            // and the OkHttp authenticator exchanges/refreshes for the
-            // current user and retries the call once.
-            if (verifiedFirebaseUid() != null) return ""
-        }
-        return "Bearer ${settings.apiSecret}"
-    }
+    fun vaultBearer(): String = selectVaultBearer(
+        providerKind = authProvider.kind,
+        verifiedUid = verifiedFirebaseUid(),
+        sessionTokenForVerifiedUser = sessionTokenForVerifiedUser(),
+        legacySecret = settings.apiSecret,
+    )
 
     /**
      * True when this install holds any credential the bridge will accept:
@@ -940,6 +926,36 @@ class AppContainer(context: Context) {
  */
 internal fun probeToken(sessionToken: String?, secret: String): String? =
     sessionToken?.takeIf { it.isNotBlank() } ?: secret.takeIf { it.isNotBlank() }
+
+/**
+ * Pure vault-bearer selection behind [AppContainer.vaultBearer], pinned by
+ * unit tests for the fresh-install cases:
+ *
+ *  - Firebase + verified user + stored session token (even just expired —
+ *    the OkHttp authenticator renews single-flight and retries once):
+ *    `Bearer <session token>`.
+ *  - Firebase + verified user + NO stored session (fresh install whose
+ *    exchange is in flight or transiently failed): EMPTY header. The
+ *    legacy secret is never substituted for the account session; the
+ *    resulting 401 drives the authenticator's exchange/refresh + retry.
+ *    Presenting the secret here is exactly what produced the
+ *    "Bearer secret rejected" failure after reinstall: the secret is
+ *    blank on a fresh install, or stale/wrong if the user typed one.
+ *  - No verified Firebase identity (mock/demo, secret-only installs):
+ *    the legacy secret, as before.
+ */
+internal fun selectVaultBearer(
+    providerKind: com.aegisvault.app.auth.ProviderKind,
+    verifiedUid: String?,
+    sessionTokenForVerifiedUser: String?,
+    legacySecret: String,
+): String {
+    if (providerKind == com.aegisvault.app.auth.ProviderKind.FIREBASE) {
+        sessionTokenForVerifiedUser?.takeIf { it.isNotBlank() }?.let { return "Bearer $it" }
+        if (!verifiedUid.isNullOrBlank()) return ""
+    }
+    return "Bearer $legacySecret"
+}
 
 /**
  * Health of the bridge, as established by the last `/health?deep=1` probe.

@@ -1,5 +1,6 @@
 package com.aegisvault.app.di
 
+import com.aegisvault.app.auth.ProviderKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -42,5 +43,90 @@ class ProbeTokenTest {
         assertNull(probeToken(null, ""))
         assertNull(probeToken(null, "   "))
         assertNull(probeToken("", ""))
+    }
+}
+
+/**
+ * Regression pin for the fresh-install "Bearer secret rejected" failure:
+ * after uninstall + reinstall the phone holds NO stored backend session.
+ * A verified Firebase user must never be sent down the legacy-secret path
+ * (blank on a fresh install, or stale/wrong if one was typed in) — the
+ * empty header drives the OkHttp authenticator's exchange/refresh + one
+ * retry with a real session token instead.
+ */
+class VaultBearerSelectionTest {
+
+    @Test
+    fun `fresh install verified user with no stored session never falls back to legacy secret`() {
+        assertEquals(
+            "",
+            selectVaultBearer(
+                providerKind = ProviderKind.FIREBASE,
+                verifiedUid = "uid-1",
+                sessionTokenForVerifiedUser = null,
+                legacySecret = "stale-typed-secret-value",
+            ),
+        )
+        assertEquals(
+            "",
+            selectVaultBearer(
+                providerKind = ProviderKind.FIREBASE,
+                verifiedUid = "uid-1",
+                sessionTokenForVerifiedUser = null,
+                legacySecret = "",
+            ),
+        )
+    }
+
+    @Test
+    fun `verified user with stored session token presents it even if just expired`() {
+        // Expiry is handled by the authenticator renewal + retry, not by
+        // swapping in the legacy secret (the pre-ac98918 bug).
+        assertEquals(
+            "Bearer session-token",
+            selectVaultBearer(
+                providerKind = ProviderKind.FIREBASE,
+                verifiedUid = "uid-1",
+                sessionTokenForVerifiedUser = "session-token",
+                legacySecret = "legacy-secret-value",
+            ),
+        )
+    }
+
+    @Test
+    fun `blank stored session token counts as no session for a verified user`() {
+        assertEquals(
+            "",
+            selectVaultBearer(
+                providerKind = ProviderKind.FIREBASE,
+                verifiedUid = "uid-1",
+                sessionTokenForVerifiedUser = "  ",
+                legacySecret = "legacy-secret-value",
+            ),
+        )
+    }
+
+    @Test
+    fun `no verified Firebase identity keeps the legacy secret path`() {
+        // Secret-only / unverified installs (transitional mode) are
+        // unchanged: the secret is the only credential they have.
+        assertEquals(
+            "Bearer legacy-secret-value",
+            selectVaultBearer(
+                providerKind = ProviderKind.FIREBASE,
+                verifiedUid = null,
+                sessionTokenForVerifiedUser = null,
+                legacySecret = "legacy-secret-value",
+            ),
+        )
+        assertEquals(
+            "Bearer legacy-secret-value",
+            selectVaultBearer(
+                providerKind = ProviderKind.MOCK,
+                verifiedUid = null,
+                sessionTokenForVerifiedUser = null,
+                legacySecret = "legacy-secret-value",
+            ),
+        )
     }
 }

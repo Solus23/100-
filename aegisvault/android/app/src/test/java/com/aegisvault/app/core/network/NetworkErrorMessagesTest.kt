@@ -69,10 +69,11 @@ class NetworkErrorMessagesTest {
         assertTrue(
             authFailureMessage(401, "Session revoked")!!.contains("revoked or expired"),
         )
-        // Wrong legacy secret.
+        // Wrong legacy secret — transitional dual-accept also answers this
+        // for invalid session tokens, so the wording stays neutral.
         assertTrue(
             authFailureMessage(401, "Invalid vault API secret")!!
-                .contains("server secret was rejected"),
+                .contains("rejected your sign-in or secret"),
         )
         // Non-token auth failures keep the server's own sentence.
         assertNull(authFailureMessage(403, "Please verify your email before signing in"))

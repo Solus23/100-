@@ -79,8 +79,13 @@ fun authFailureMessage(status: Int, serverMessage: String?): String? {
             "Your session expired or was rejected. Sign in again to continue."
         message.contains("invalid refresh token") || message.contains("session revoked") ->
             "Your session was revoked or expired. Sign in again to continue."
+        // Transitional dual-accept ambiguity: the bridge's fallthrough
+        // answers "Invalid vault API secret" for BOTH a wrong legacy
+        // secret and an invalid/expired session token, so never blame
+        // the secret alone — the client knows which credential it sent,
+        // the server message does not say.
         message.contains("invalid vault api secret") ->
-            "The server secret was rejected. Check it in Settings, or sign in again."
+            "The server rejected your sign-in or secret. Sign in again, or check the secret in Settings."
         else -> null
     }
 }
