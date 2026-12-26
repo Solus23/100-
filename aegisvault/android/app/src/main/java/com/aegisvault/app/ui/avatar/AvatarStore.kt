@@ -48,6 +48,15 @@ object AvatarStore {
 
     /** Copies a picked image into app-private storage (downscaled, PNG). */
     fun saveCustomFromUri(context: Context, uri: Uri): Boolean = runCatching {
+        // Validate dimensions before decoding: reject absurd sources
+        // instead of risking an OOM on a 100+ megapixel photo.
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            BitmapFactory.decodeStream(input, null, bounds)
+        } ?: return false
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+        if (bounds.outWidth > 8192 || bounds.outHeight > 8192) return false
+        if (bounds.outWidth.toLong() * bounds.outHeight.toLong() > 64_000_000L) return false
         context.contentResolver.openInputStream(uri)?.use { input ->
             val bitmap = BitmapFactory.decodeStream(input) ?: return false
             val scaled = if (bitmap.width > CUSTOM_MAX_PX || bitmap.height > CUSTOM_MAX_PX) {
@@ -100,6 +109,60 @@ object AvatarStore {
         container.settings.setAvatarConfigJson(config.toJson())
         val token = container.authSessions.storedBackendAccessToken() ?: return
         runCatching { container.authBackend.saveAvatarConfig(token, config) }
+    }
+
+    // --- Avatar Universe (v2) -------------------------------------------
+    // Coexists with the classic v1 config above: never overwrites or
+    // deletes it. A stored v2 config wins for display; otherwise the
+    // classic procedural avatar (and deterministic default) still applies.
+
+    /** Stored Universe config, or null when this device never customised one. */
+    fun resolveUniverse(container: AppContainer): AvatarUniverseConfig? =
+        AvatarUniverseConfig.fromJson(container.settings.avatarUniverseConfigJson)
+
+    fun universeFavorites(container: AppContainer): List<AvatarUniverseConfig> =
+        container.settings.avatarUniverseFavorites
+            .split("\n")
+            .filter { it.isNotBlank() }
+            .mapNotNull { AvatarUniverseConfig.fromJson(it) }
+
+    fun saveUniverseFavorites(container: AppContainer, favorites: List<AvatarUniverseConfig>) {
+        container.settings.setAvatarUniverseFavorites(favorites.take(24).map { it.toJson() })
+    }
+
+    fun universeRecent(container: AppContainer): List<AvatarUniverseConfig> =
+        container.settings.avatarUniverseRecent
+            .split("\n")
+            .filter { it.isNotBlank() }
+            .mapNotNull { AvatarUniverseConfig.fromJson(it) }
+
+    /** Most-recent-first, de-duplicated, capped. Current selection is preserved by callers. */
+    fun pushUniverseRecent(container: AppContainer, config: AvatarUniverseConfig) {
+        val json = config.normalized().toJson()
+        val existing = container.settings.avatarUniverseRecent
+            .split("\n")
+            .filter { it.isNotBlank() && it != json }
+        container.settings.setAvatarUniverseRecent((listOf(json) + existing).take(24))
+    }
+
+    fun clearUniverseRecent(container: AppContainer) {
+        container.settings.setAvatarUniverseRecent(emptyList())
+    }
+
+    /** Persists locally, then best-effort pushes to the account on the bridge. */
+    suspend fun persistUniverse(container: AppContainer, config: AvatarUniverseConfig) {
+        val normalized = config.normalized()
+        container.settings.setAvatarUniverseConfigJson(normalized.toJson())
+        val token = container.authSessions.storedBackendAccessToken() ?: return
+        runCatching { container.authBackend.saveUniverseConfig(token, normalized) }
+    }
+
+    /** Adopts the account's Universe config only when this device has none. */
+    suspend fun pullUniverseRemote(container: AppContainer) {
+        if (container.settings.avatarUniverseConfigJson.isNotBlank()) return
+        val token = container.authSessions.storedBackendAccessToken() ?: return
+        val remote = runCatching { container.authBackend.universeConfig(token) }.getOrNull() ?: return
+        container.settings.setAvatarUniverseConfigJson(remote.toJson())
     }
 
     /**

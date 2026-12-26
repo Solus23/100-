@@ -104,6 +104,17 @@ interface BackendSessionClient {
     ): Unit =
         throw BackendAuthException(null, "UNSUPPORTED", "Avatar sync is not available")
 
+    /** This account's Avatar Universe config, or null when unset/legacy-shaped. */
+    suspend fun universeConfig(accessToken: String): com.aegisvault.app.ui.avatar.AvatarUniverseConfig? =
+        throw BackendAuthException(null, "UNSUPPORTED", "Avatar sync is not available")
+
+    /** Persist this account's Avatar Universe config (best-effort sync). */
+    suspend fun saveUniverseConfig(
+        accessToken: String,
+        config: com.aegisvault.app.ui.avatar.AvatarUniverseConfig,
+    ): Unit =
+        throw BackendAuthException(null, "UNSUPPORTED", "Avatar sync is not available")
+
     /** Revoke every session except the caller's. Returns the count. */
     suspend fun revokeOtherDevices(accessToken: String): Int =
         throw BackendAuthException(null, "UNSUPPORTED", "Device revocation is not available")
@@ -157,9 +168,34 @@ class RetrofitBackendSessionClient(
     override suspend fun avatarConfig(
         accessToken: String,
     ): com.aegisvault.app.ui.avatar.AvatarConfig? =
-        com.aegisvault.app.ui.avatar.AvatarConfig.fromWireMap(
-            request { api.avatar("Bearer $accessToken") }.avatar,
-        )
+        // A v2 (Universe) object on the server fails the Map<String, Int>
+        // parse — that is expected, not an error: legacy pull is a no-op
+        // then, and universeConfig() owns the v2 shape.
+        runCatching {
+            com.aegisvault.app.ui.avatar.AvatarConfig.fromWireMap(
+                request { api.avatar("Bearer $accessToken") }.avatar,
+            )
+        }.getOrNull()
+
+    override suspend fun universeConfig(
+        accessToken: String,
+    ): com.aegisvault.app.ui.avatar.AvatarUniverseConfig? {
+        val raw = request { api.avatarUniverse("Bearer $accessToken") }.avatar ?: return null
+        return com.aegisvault.app.ui.avatar.AvatarUniverseConfig.fromJson(raw.toString())
+    }
+
+    override suspend fun saveUniverseConfig(
+        accessToken: String,
+        config: com.aegisvault.app.ui.avatar.AvatarUniverseConfig,
+    ) {
+        val json = com.google.gson.JsonParser.parseString(config.toJson()).asJsonObject
+        request {
+            api.saveAvatarUniverse(
+                "Bearer $accessToken",
+                com.aegisvault.app.data.remote.dto.AvatarUniverseRequest(json),
+            )
+        }
+    }
 
     override suspend fun saveAvatarConfig(
         accessToken: String,

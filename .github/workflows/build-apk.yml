@@ -54,6 +54,11 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      # Avatar Universe catalog must match the bundled asset files exactly.
+      - name: Verify avatar catalog matches bundled assets
+        working-directory: ${{ github.workspace }}
+        run: python3 tools/avatar/gen_catalog.py --check
+
       - name: Run unit tests
         id: tests
         run: |
