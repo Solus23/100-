@@ -65,6 +65,19 @@ const SESSION_ROTATED_AT_DDL =
 const SESSION_PREV_HASHES_DDL =
   'ALTER TABLE vault_sessions ADD COLUMN IF NOT EXISTS prev_refresh_hashes text';
 
+export const AVATAR_TABLE_DDL = `
+CREATE TABLE IF NOT EXISTS user_avatars (
+  account_id  text PRIMARY KEY,
+  config_json text NOT NULL DEFAULT '{}',
+  updated_at  timestamptz NOT NULL DEFAULT now()
+)`;
+
+// RLS on, no policies: anon/authenticated PostgREST roles are denied
+// outright; the bridge's postgres/service_role connection (BYPASSRLS)
+// keeps full access. Firebase UIDs are not Supabase auth.uid() values,
+// so no auth-based policies are (or should be) defined on these tables.
+const ACCOUNT_RLS_DDL = 'ALTER TABLE vault_accounts ENABLE ROW LEVEL SECURITY';
+const SESSION_RLS_DDL = 'ALTER TABLE vault_sessions ENABLE ROW LEVEL SECURITY';
 const SESSION_INDEX_DDL =
   'CREATE INDEX IF NOT EXISTS vault_sessions_account_idx ON vault_sessions (account_id)';
 const SESSION_ACCESS_INDEX_DDL =
@@ -134,6 +147,7 @@ export function createMemoryAccountStore() {
   const accountsById = new Map();
   const accountsByUid = new Map();
   const sessionsById = new Map();
+  const avatarsByAccount = new Map();
 
   return {
     kind: 'memory',
@@ -279,20 +293,32 @@ export function createMemoryAccountStore() {
         .filter((s) => s.accountId === accountId && !s.revokedAt)
         .map(copySession);
     },
+
+    async getAvatar(accountId) {
+      return avatarsByAccount.get(accountId) ?? null;
+    },
+
+    async upsertAvatar(accountId, configJson) {
+      avatarsByAccount.set(accountId, configJson);
+      return configJson;
+    },
   };
 }
 
-function createPostgresAccountStore(pool) {
+export function createPostgresAccountStore(pool) {
   let schemaReady = null;
   const ensureSchema = () => {
     schemaReady ??= (async () => {
       await pool.query(ACCOUNT_TABLE_DDL);
+      await pool.query(AVATAR_TABLE_DDL);
       await pool.query(SESSION_TABLE_DDL);
       await pool.query(SESSION_ROTATED_AT_DDL);
       await pool.query(SESSION_PREV_HASHES_DDL);
       await pool.query(SESSION_INDEX_DDL);
       await pool.query(SESSION_ACCESS_INDEX_DDL);
       await pool.query(SESSION_REFRESH_INDEX_DDL);
+      await pool.query(ACCOUNT_RLS_DDL);
+      await pool.query(SESSION_RLS_DDL);
     })();
     return schemaReady;
   };
@@ -437,6 +463,26 @@ function createPostgresAccountStore(pool) {
       );
       return rows.map(sessionRowToRecord);
     },
+
+    async getAvatar(accountId) {
+      await ensureSchema();
+      const { rows } = await pool.query(
+        'SELECT config_json FROM user_avatars WHERE account_id = $1',
+        [accountId],
+      );
+      return rows[0]?.config_json ?? null;
+    },
+
+    async upsertAvatar(accountId, configJson) {
+      await ensureSchema();
+      await pool.query(
+        `INSERT INTO user_avatars (account_id, config_json, updated_at)
+         VALUES ($1, $2, now())
+         ON CONFLICT (account_id) DO UPDATE SET config_json = EXCLUDED.config_json, updated_at = now()`,
+        [accountId, configJson],
+      );
+      return configJson;
+    },
   };
 }
 
@@ -479,5 +525,7 @@ export function createAccountStore(config) {
     getSessionById: lazy('getSessionById'),
     revokeOtherSessions: lazy('revokeOtherSessions'),
     listSessions: lazy('listSessions'),
+    getAvatar: lazy('getAvatar'),
+    upsertAvatar: lazy('upsertAvatar'),
   };
 }

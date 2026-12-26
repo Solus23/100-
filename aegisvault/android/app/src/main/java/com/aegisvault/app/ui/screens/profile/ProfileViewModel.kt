@@ -106,6 +106,11 @@ class ProfileViewModel(private val container: AppContainer) : ViewModel() {
 
     init {
         viewModelScope.launch {
+            // Adopt the account-synced avatar config when this device has
+            // never customised one (best-effort; local state wins otherwise).
+            com.aegisvault.app.ui.avatar.AvatarStore.pullRemote(container)
+        }
+        viewModelScope.launch {
             container.authViewModel.state.collect { auth ->
                 _state.update { it.copy(user = auth.user, isMock = auth.isMock) }
             }

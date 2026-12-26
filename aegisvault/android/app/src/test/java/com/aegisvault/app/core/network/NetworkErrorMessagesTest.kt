@@ -1,6 +1,7 @@
 package com.aegisvault.app.core.network
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.ConnectException
@@ -44,7 +45,40 @@ class NetworkErrorMessagesTest {
     fun `platform error pages become plain language`() {
         assertTrue(httpFailureMessage(503, "HTTP 503").contains("starting up"))
         assertTrue(httpFailureMessage(401, "HTTP 401").contains("secret"))
+        assertTrue(httpFailureMessage(401, "HTTP 401").contains("rejected your sign-in"))
+        assertTrue(httpFailureMessage(403, "HTTP 403").contains("rejected your sign-in"))
         assertTrue(httpFailureMessage(413, "HTTP 413").contains("larger"))
+    }
+
+    @Test
+    fun `auth rejections distinguish missing, expired and wrong-secret`() {
+        // Missing credential (transitional fallthrough names VAULT_API_SECRET).
+        assertTrue(
+            authFailureMessage(401, "Authorization header must be `Bearer <VAULT_API_SECRET>`")!!
+                .contains("not signed in"),
+        )
+        // Expired/rejected backend session.
+        assertTrue(
+            authFailureMessage(401, "Invalid or expired session token")!!
+                .contains("session expired"),
+        )
+        assertTrue(
+            authFailureMessage(401, "Invalid or expired access token")!!
+                .contains("session expired"),
+        )
+        assertTrue(
+            authFailureMessage(401, "Session revoked")!!.contains("revoked or expired"),
+        )
+        // Wrong legacy secret — transitional dual-accept also answers this
+        // for invalid session tokens, so the wording stays neutral.
+        assertTrue(
+            authFailureMessage(401, "Invalid vault API secret")!!
+                .contains("rejected your sign-in or secret"),
+        )
+        // Non-token auth failures keep the server's own sentence.
+        assertNull(authFailureMessage(403, "Please verify your email before signing in"))
+        assertNull(authFailureMessage(403, "This account is disabled"))
+        assertNull(authFailureMessage(500, "Invalid or expired session token"))
     }
 
     @Test

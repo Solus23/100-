@@ -8,7 +8,6 @@ import com.aegisvault.app.core.security.MasterKeyBackup
 import com.aegisvault.app.core.security.VaultKeyStore
 import com.aegisvault.app.domain.backup.isNoBackup
 import com.aegisvault.app.core.security.VaultSession
-import com.aegisvault.app.data.remote.VaultApi
 import com.aegisvault.app.di.AppContainer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -473,19 +472,25 @@ class UnlockViewModel(private val container: AppContainer) : ViewModel() {
 
     /**
      * What the configured server already holds, for the setup guard. UNKNOWN
-     * (no secret configured, offline, bad secret) never blocks creation —
-     * first-run setup must keep working offline; only a *positive* sighting
-     * of an existing vault pauses to warn.
+     * (no sign-in or secret configured, offline, bad credential) never
+     * blocks creation — first-run setup must keep working offline; only a
+     * *positive* sighting of an existing vault pauses to warn.
+     *
+     * The credential check is session-aware (see
+     * [AppContainer.hasUsableCredential]): on a fresh install the user has
+     * just signed in and holds a backend session, but no legacy secret yet.
+     * Keying this guard off the secret alone returned UNKNOWN there, silently
+     * skipped the guard, and let setup mint a replacement master key over
+     * the existing vault.
      */
     private suspend fun probeExistingVault(): Probe {
-        val secret = container.settings.apiSecret
-        if (secret.isBlank()) return Probe.UNKNOWN
+        if (!container.hasUsableCredential()) return Probe.UNKNOWN
         val backup = withContext(Dispatchers.IO) {
             runCatching { container.masterKeyBackup.latestInfo() }.getOrNull()
         }
         if (backup is com.aegisvault.app.core.network.ApiResult.Success) return Probe.HAS_BACKUP
         val items = withContext(Dispatchers.IO) {
-            runCatching { container.api.items(VaultApi.bearer(secret), limit = 1) }.getOrNull()
+            runCatching { container.api.items(container.vaultBearer(), limit = 1) }.getOrNull()
         }
         if (items == null || !items.isSuccessful) return Probe.UNKNOWN
         val count = items.body()?.count ?: -1

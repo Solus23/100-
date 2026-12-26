@@ -66,6 +66,20 @@ services:
       - key: VAULT_API_SECRET
         sync: false
 
+      # Firebase project id for account auth (/auth/session). A project id
+      # is a public identifier, not a secret, so it is baked in (matching
+      # aegisvault/server/render.yaml): without it the exchange endpoint
+      # answers 501 AUTH_NOT_CONFIGURED and fresh installs can never obtain
+      # a backend session — the root cause class behind the fresh-install
+      # bearer-token error. Confirm it appears in the Render dashboard.
+      - key: FIREBASE_PROJECT_ID
+        value: "televault-2505e"
+      # Keep false until the existing-owner migration + item-owner backfill
+      # are verified (docs/AUTH_OWNER_MIGRATION.md). While false, vault
+      # routes accept the legacy secret AND/OR a TELEVAULT session token.
+      - key: AUTH_REQUIRED
+        value: "false"
+
       # ---- Tuning (safe to commit) ---------------------------------------
       - key: NODE_VERSION
         value: "22"

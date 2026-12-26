@@ -42,14 +42,19 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         val wifiOnlyTransfers: Boolean = false,
         /** Transfers hold until charging. */
         val chargingOnlyTransfers: Boolean = false,
-        /** Liquid sign-in preview (demo auth) is enabled. */
-        val liquidAuthPreview: Boolean = false,
         /** Show the account sign-out row (auth gate active or preview on). */
         val showAccountSignOut: Boolean = false,
         /** Per-transfer speed cap in MB/s; 0 = unlimited. */
         val transferLimitMb: Int = 0,
         /** Simultaneous uploads/downloads (1–10). */
         val transferConcurrency: Int = 3,
+        /** Streaming quality ladders (playback only; downloads stay original). */
+        val videoQualityWifi: String = "auto",
+        val videoQualityMobile: String = "auto",
+        val musicQualityWifi: String = "auto",
+        val musicQualityMobile: String = "auto",
+        val dataSaver: Boolean = false,
+        val showPlaybackInfo: Boolean = false,
         /** Log request lines (never the secret) for diagnosing connection trouble. */
         val verboseLogging: Boolean = false,
         val duressBusy: Boolean = false,
@@ -123,8 +128,13 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             chargingOnlyTransfers = settings.chargingOnlyTransfers,
             transferLimitMb = (settings.transferRateLimitBytesPerSecond / (1024L * 1024L)).toInt(),
             transferConcurrency = settings.transferConcurrency,
+            videoQualityWifi = settings.videoQualityWifi,
+            videoQualityMobile = settings.videoQualityMobile,
+            musicQualityWifi = settings.musicQualityWifi,
+            musicQualityMobile = settings.musicQualityMobile,
+            dataSaver = settings.dataSaver,
+            showPlaybackInfo = settings.showPlaybackInfo,
             verboseLogging = settings.verboseLogging,
-            liquidAuthPreview = settings.liquidAuthPreview,
             showAccountSignOut = container.authGateActive,
         )
     }
@@ -256,14 +266,6 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         settings.setBiometricUnlock(enabled)
         if (!enabled) container.keyStore.clearBiometricKey()
         _state.value = _state.value.copy(biometric = enabled)
-    }
-
-    fun setLiquidAuthPreview(enabled: Boolean) {
-        settings.setLiquidAuthPreview(enabled)
-        _state.value = _state.value.copy(
-            liquidAuthPreview = enabled,
-            showAccountSignOut = container.authGateActive,
-        )
     }
 
     /** Explicit account sign-out (spec: no silent/remember-me sessions). */
@@ -446,6 +448,36 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         _state.value = _state.value.copy(wifiOnlyTransfers = enabled)
     }
 
+    fun setVideoQualityWifi(quality: String) {
+        settings.setVideoQualityWifi(quality)
+        _state.value = _state.value.copy(videoQualityWifi = quality)
+    }
+
+    fun setVideoQualityMobile(quality: String) {
+        settings.setVideoQualityMobile(quality)
+        _state.value = _state.value.copy(videoQualityMobile = quality)
+    }
+
+    fun setMusicQualityWifi(quality: String) {
+        settings.setMusicQualityWifi(quality)
+        _state.value = _state.value.copy(musicQualityWifi = quality)
+    }
+
+    fun setMusicQualityMobile(quality: String) {
+        settings.setMusicQualityMobile(quality)
+        _state.value = _state.value.copy(musicQualityMobile = quality)
+    }
+
+    fun setDataSaver(enabled: Boolean) {
+        settings.setDataSaver(enabled)
+        _state.value = _state.value.copy(dataSaver = enabled)
+    }
+
+    fun setShowPlaybackInfo(enabled: Boolean) {
+        settings.setShowPlaybackInfo(enabled)
+        _state.value = _state.value.copy(showPlaybackInfo = enabled)
+    }
+
     fun setChargingOnlyTransfers(enabled: Boolean) {
         settings.setChargingOnlyTransfers(enabled)
         _state.value = _state.value.copy(chargingOnlyTransfers = enabled)
@@ -521,9 +553,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             }
             updateSecret(typed)
         }
-        if (settings.apiSecret.isBlank()) {
+        if (!container.hasUsableCredential()) {
             container.connectionStatus.value = ConnectionStatus.Broken(
-                "No secret saved yet. Paste it into the token box, then tap Test connection.",
+                "No sign-in or secret on this phone yet. Sign in with Google, or paste the " +
+                    "server secret into the token box, then tap Test connection.",
             )
             return false
         }

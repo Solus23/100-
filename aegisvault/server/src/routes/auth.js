@@ -41,6 +41,34 @@ export function createAuthRouter({ config, sessionService }) {
     return auth;
   }
 
+  // Per-account generated-avatar configuration. The config is compact
+  // option indices (see the Android avatar engine); the bridge stores it
+  // opaquely per account so the avatar follows the user across devices.
+  router.get('/avatar', async (req, res, next) => {
+    try {
+      const { account } = await requireSession(req);
+      res.status(200).json({ avatar: await sessionService.getAvatarConfig(account.id) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.put('/avatar', async (req, res, next) => {
+    try {
+      const { account } = await requireSession(req);
+      const { config } = req.body ?? {};
+      if (!config || typeof config !== 'object' || Array.isArray(config)) {
+        throw badRequest('`config` object is required');
+      }
+      if (JSON.stringify(config).length > 8192) {
+        throw badRequest('Avatar configuration is too large');
+      }
+      res.status(200).json({ avatar: await sessionService.saveAvatarConfig(account.id, config) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   // Exchange a verified Firebase ID token for short-lived bridge sessions.
   router.post('/session', async (req, res, next) => {
     try {

@@ -46,6 +46,12 @@ class PlaybackController(
      * end of part 1.
      */
     private val splitGroupOf: suspend (VaultItem) -> List<VaultItem> = { listOf(it) },
+    /** Effective music quality ladder value ("auto"|"48"|...|"original"). */
+    private val musicQualityProvider: () -> String = { "auto" },
+    /** Persists a user-chosen music quality for the current network type. */
+    private val musicQualitySaver: (String) -> Unit = {},
+    /** Data Saver caps Auto at ~96 kbps on mobile data. */
+    private val dataSaverProvider: () -> Boolean = { false },
 ) {
 
     /** Everything the mini player and now-playing screen need to render. */
@@ -68,6 +74,14 @@ class PlaybackController(
         /** `VaultItem.id` of the track on the deck, so lists can highlight it. */
         val currentMediaId: String? = null,
         val playbackSpeed: Float = 1f,
+        /** Music quality preference in effect ("auto"/"original"/kbps). */
+        val audioQualityPref: String = "auto",
+        /** Bitrate of the rendition actually playing, kbps (null = unknown). */
+        val audioBitrateKbps: Int? = null,
+        /** Codec label of the playing rendition (e.g. "MP4A"), when known. */
+        val audioCodec: String? = null,
+        /** Distinct kbps renditions this track actually offers, descending. */
+        val audioOptions: List<Int> = emptyList(),
         /** Sleep-timer preset in minutes (0 = off); playback pauses when it fires. */
         val sleepTimerMinutes: Int = 0,
         /** A-B repeat in-point (ms), or -1 when unset. */
@@ -155,6 +169,12 @@ class PlaybackController(
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
             publishState(player)
+        }
+
+        override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+            // Re-apply the saved music-quality ladder to the new track's
+            // renditions (idempotent; guarded by lastQualityKey).
+            controller?.let { applyAudioQuality(it, tracks) }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -355,6 +375,83 @@ class PlaybackController(
         publishState(active)
     }
 
+    // --- music streaming quality -------------------------------------
+
+    private var lastQualityKey: String? = null
+
+    private fun kbpsOf(format: androidx.media3.common.Format): Int? {
+        val bps = if (format.averageBitrate > 0) format.averageBitrate else format.bitrate
+        return if (bps > 0) bps / 1000 else null
+    }
+
+    private fun selectedAudioFormat(player: Player): androidx.media3.common.Format? {
+        for (group in player.currentTracks.groups) {
+            if (group.type != androidx.media3.common.C.TRACK_TYPE_AUDIO || !group.isSelected) continue
+            val index = (0 until group.length).firstOrNull { group.isTrackSelected(it) } ?: continue
+            return group.getTrackFormat(index)
+        }
+        return null
+    }
+
+    private fun audioFormatOptions(player: Player): List<Int> =
+        player.currentTracks.groups
+            .filter { it.type == androidx.media3.common.C.TRACK_TYPE_AUDIO }
+            .flatMap { g -> (0 until g.length).map { g.getTrackFormat(it) } }
+            .mapNotNull { kbpsOf(it) }
+            .distinct()
+            .sortedDescending()
+
+    private fun isOnWifiForQuality(): Boolean {
+        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return true
+        val network = manager.activeNetwork ?: return true
+        val caps = manager.getNetworkCapabilities(network) ?: return true
+        return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    private fun resolveAudioTargetKbps(pref: String): Int? = when (pref) {
+        "original" -> null
+        "auto" -> if (!isOnWifiForQuality() && dataSaverProvider()) 96 else null
+        else -> pref.toIntOrNull()
+    }
+
+    private fun applyAudioQuality(player: Player, tracks: androidx.media3.common.Tracks = player.currentTracks) {
+        val pref = musicQualityProvider()
+        val key = pref + "|" + (player.currentMediaItem?.mediaId ?: "")
+        if (key == lastQualityKey) return
+        val target = resolveAudioTargetKbps(pref)
+        val builder = androidx.media3.common.TrackSelectionParameters.DEFAULT.buildUpon()
+        if (target != null) {
+            val candidates = tracks.groups
+                .filter { it.type == androidx.media3.common.C.TRACK_TYPE_AUDIO }
+                .flatMap { g -> (0 until g.length).filter { g.isTrackSupported(it) }.map { g to it } }
+                .map { (g, i) -> Triple(g, i, kbpsOf(g.getTrackFormat(i)) ?: Int.MAX_VALUE) }
+            val chosen = candidates.filter { it.third <= target }.maxByOrNull { it.third }
+                ?: candidates.minByOrNull { it.third }
+            chosen?.let { (g, i, _) ->
+                builder.addOverride(androidx.media3.common.TrackSelectionOverride(g.mediaTrackGroup, i))
+            }
+        }
+        runCatching { player.trackSelectionParameters = builder.build() }
+            .onSuccess { lastQualityKey = key }
+            .onFailure { Log.w(TAG, "could not apply audio quality", it) }
+    }
+
+    /**
+     * User picked a quality in Now Playing. Persists for the current
+     * network type and applies immediately without restarting playback
+     * (position, lyrics and background/notification playback continue).
+     * Labels are always the track's measured bitrate — never "lossless"
+     * for lossy codecs.
+     */
+    fun selectAudioQuality(pref: String) {
+        musicQualitySaver(pref)
+        lastQualityKey = null
+        val active = controller ?: return
+        applyAudioQuality(active)
+        publishState(active)
+    }
+
     /** Current playback position, for lyric synchronization. */
     val positionMs: Long get() = controller?.currentPosition ?: 0L
 
@@ -541,6 +638,12 @@ class PlaybackController(
             currentIndex = player.currentMediaItemIndex.coerceAtLeast(0),
             currentMediaId = player.currentMediaItem?.mediaId,
             playbackSpeed = player.playbackParameters.speed,
+            audioQualityPref = musicQualityProvider(),
+            audioBitrateKbps = selectedAudioFormat(player)?.let { kbpsOf(it) },
+            audioCodec = selectedAudioFormat(player)?.let { fmt ->
+                fmt.codecs?.substringBefore(",")?.trim()?.uppercase()?.takeIf { it.isNotBlank() } ?: fmt.sampleMimeType
+            },
+            audioOptions = audioFormatOptions(player),
             sleepTimerMinutes = sleepTimerMinutes,
             loopStartMs = loopStartMs,
             loopEndMs = loopEndMs,

@@ -110,6 +110,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aegisvault.app.ui.screens.applock.AppLockInviteAccumulator
+import com.aegisvault.app.ui.avatar.AvatarStore
+import com.aegisvault.app.ui.avatar.AvatarStudioScreen
 import com.aegisvault.app.ui.screens.applock.AppLockInviteSheet
 import com.aegisvault.app.ui.screens.applock.AppLockSetupDialog
 import com.aegisvault.app.ui.screens.applock.AppLockDialogMode
@@ -147,6 +149,7 @@ object Routes {
     const val TIMELINE = "timeline"
     const val DOWNLOAD = "download"
     const val PROFILE = "profile"
+    const val AVATAR_STUDIO = "avatar_studio"
 
     const val ARG_ITEM_ID = "itemId"
     const val ARG_PLAYLIST_ID = "playlistId"
@@ -579,6 +582,7 @@ fun AegisNavHost(
                     }
                 }
 
+                val vaultAvatarContext = androidx.compose.ui.platform.LocalContext.current
                 VaultScreen(
                     viewModel = vaultViewModel,
                     downloads = downloads,
@@ -594,6 +598,20 @@ fun AegisNavHost(
                     onOpenProfile = { navController.navigate(Routes.PROFILE) },
                     profileInitials = profileInitials(authState.user),
                     profilePhotoUrl = authState.user?.photoUrl,
+                    avatarConfig = remember(authState.user?.uid, container.settings.state.value.avatarConfigJson) {
+                        if (container.settings.avatarConfigJson.isNotBlank()) {
+                            com.aegisvault.app.ui.avatar.AvatarConfig.fromJson(container.settings.avatarConfigJson)
+                        } else {
+                            AvatarStore.resolve(container, authState.user?.uid)
+                        }
+                    },
+                    avatarCustom = remember(container.settings.state.value.avatarCustom) {
+                        if (container.settings.state.value.avatarCustom) {
+                            AvatarStore.loadCustomBitmap(vaultAvatarContext)
+                        } else {
+                            null
+                        }
+                    },
                 )
             }
 
@@ -715,6 +733,14 @@ fun AegisNavHost(
                     onSelectTheme = onSelectTheme,
                     onBack = { navController.popBackStack() },
                     onReplayOnboarding = { replayIntro = true },
+                    onOpenAvatarStudio = { navController.navigate(Routes.AVATAR_STUDIO) },
+                )
+            }
+
+            composable(Routes.AVATAR_STUDIO) {
+                AvatarStudioScreen(
+                    container = container,
+                    onBack = { navController.popBackStack() },
                 )
             }
 
@@ -788,6 +814,8 @@ fun AegisNavHost(
                     onCycleSleepTimer = container.playback::cycleSleepTimer,
                     onSmartQueue = { scope.launch { container.playback.smartQueue() } },
                     onToggleLoopPoint = container.playback::toggleLoopPoint,
+                    onSelectAudioQuality = container.playback::selectAudioQuality,
+                    showPlaybackInfo = container.settings.state.value.showPlaybackInfo,
                     onRepeat = container.playback::cycleRepeat,
                     onSeek = container.playback::seekToFraction,
                     onDownload = {

@@ -90,6 +90,21 @@ class AuthSessionStore(
     fun storedBackendAccessToken(): String? =
         current()?.takeIf { it.refreshToken.isNotEmpty() }?.token?.value?.takeIf { it.isNotBlank() }
 
+    /**
+     * Stored backend access token for ONE account, regardless of expiry.
+     * Request-path token selection must be uid-scoped: after an account
+     * switch (or a stale record from a previous sign-in) the previous
+     * account's token must never be presented for the current user.
+     */
+    fun storedBackendAccessTokenFor(uid: String): String? =
+        current()?.takeIf { it.uid == uid && it.refreshToken.isNotEmpty() }
+            ?.token?.value?.takeIf { it.isNotBlank() }
+
+    /** Unexpired backend access token for ONE account, else null. */
+    fun validAccessTokenFor(uid: String): String? =
+        current()?.takeIf { it.uid == uid }
+            ?.let { if (clock() < it.token.expiresAtMs) it.token.value else null }
+
     /** True when [uid]'s access token stays valid for at least [skewMs] more. */
     fun isFreshFor(uid: String, skewMs: Long): Boolean {
         val session = current() ?: return false

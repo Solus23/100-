@@ -75,6 +75,30 @@ create index if not exists vault_items_updated_idx2
 create index if not exists vault_items_trashed_idx
     on public.vault_items (is_trashed) where is_trashed;
 
+-- Adaptive-streaming metadata (master upgrade). Variant rows are
+-- registered by clients that generated renditions on-device; processing
+-- jobs track the worker lifecycle. Created before their indexes.
+create table if not exists public.vault_item_variants (
+    id          uuid primary key default gen_random_uuid(),
+    item_id     uuid not null,
+    kind        text not null,
+    label       text not null,
+    width       integer,
+    height      integer,
+    bitrate_bps bigint,
+    codec       text,
+    storage_ref text not null,
+    created_at  timestamptz not null default now()
+);
+create table if not exists public.media_processing_jobs (
+    id          uuid primary key default gen_random_uuid(),
+    item_id     uuid not null,
+    status      text not null default 'queued',
+    error_code  text,
+    created_at  timestamptz not null default now(),
+    updated_at  timestamptz not null default now()
+);
+
 -- Hard-delete tombstones for the incremental sync change feed.
 create table if not exists public.vault_tombstones (
     id         uuid primary key,
@@ -103,6 +127,18 @@ create index if not exists vault_items_tags_idx
 create index if not exists vault_items_updated_idx
     on public.vault_items (updated_at);
 
+create index if not exists vault_item_variants_item_idx
+    on public.vault_item_variants (item_id);
+
+create index if not exists vault_item_variants_kind_idx
+    on public.vault_item_variants (item_id, kind);
+
+create index if not exists media_processing_jobs_item_idx
+    on public.media_processing_jobs (item_id);
+
+create index if not exists media_processing_jobs_status_idx
+    on public.media_processing_jobs (status);
+
 -- Keep updated_at honest even when a client forgets to send it.
 create or replace function public.vault_items_touch_updated_at()
 returns trigger
@@ -127,3 +163,30 @@ alter table public.vault_items enable row level security;
 revoke all on public.vault_items from anon;
 revoke all on public.vault_items from authenticated;
 grant all on public.vault_items to service_role;
+
+-- Account/session/key-backup tables are created by the bridge stores on
+-- boot; lock them down the same way (guarded, so this file also runs on
+-- the pair-store deployment that has no vault_accounts table). Canonical
+-- migration: migrations/20261226_enable_vault_rls.sql. The bridge also
+-- enables RLS itself on boot (AccountStore/KeyBackupStore DDL).
+do $$
+declare
+  t text;
+  store_tables text[] := array['vault_accounts', 'vault_sessions', 'vault_key_backup'];
+begin
+  foreach t in array store_tables loop
+    if to_regclass('public.' || t) is null then
+      continue;
+    end if;
+    execute format('alter table public.%I enable row level security', t);
+    if exists (select 1 from pg_roles where rolname = 'anon') then
+      execute format('revoke all on public.%I from anon', t);
+    end if;
+    if exists (select 1 from pg_roles where rolname = 'authenticated') then
+      execute format('revoke all on public.%I from authenticated', t);
+    end if;
+    if exists (select 1 from pg_roles where rolname = 'service_role') then
+      execute format('grant all on public.%I to service_role', t);
+    end if;
+  end loop;
+end $$;

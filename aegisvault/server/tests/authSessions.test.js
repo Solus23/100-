@@ -335,6 +335,35 @@ test('transitional mode accepts a session token on vault routes alongside the le
   }
 });
 
+test('regression: wrong bearer gets the legacy rejection message, newly exchanged session succeeds', async () => {
+  // Pins the exact fresh-install failure surface: the vault middleware
+  // (sessionAuth fallthrough to the legacy gate in middleware/auth.js)
+  // answers 401 "Invalid vault API secret" for a wrong bearer, and
+  // 401 "Authorization header must be..." for a missing one. A session
+  // minted by a fresh Firebase exchange is accepted on the same routes.
+  const { app } = buildApp({}, {
+    accountStore: createMemoryAccountStore(),
+    idTokenVerifier: fakeVerifier(),
+  });
+  const { baseUrl, close } = await listen(app);
+  try {
+    const wrong = await call(baseUrl, '/items', { token: 'wrong-bearer-value' });
+    assert.equal(wrong.status, 401);
+    assert.equal(wrong.body.error.message, 'Invalid vault API secret');
+
+    const missing = await call(baseUrl, '/items', {});
+    assert.equal(missing.status, 401);
+    assert.match(missing.body.error.message, /Authorization header must be/);
+
+    const session = await exchange(baseUrl, 'token-grace');
+    assert.equal(session.status, 200);
+    const ok = await call(baseUrl, '/items', { token: session.body.accessToken });
+    assert.equal(ok.status, 200);
+  } finally {
+    await close();
+  }
+});
+
 test('default mode keeps legacy secret behaviour on vault routes', async () => {
   const { app } = buildApp({}, {
     accountStore: createMemoryAccountStore(),

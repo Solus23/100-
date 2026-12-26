@@ -551,28 +551,17 @@ fun GlassSecondaryButton(
 }
 
 /**
- * The multicolour "G" — four arc segments in Google's brand colours plus the
- * horizontal bar, drawn with primitives (asset-free).
+ * The official multicolour Google "G" vector (res/drawable/ic_google_g.xml)
+ * — exact brand geometry and colours, replacing the earlier hand-drawn
+ * Canvas approximation whose arc angles left visible gaps/offsets.
  */
 @Composable
 private fun GoogleGMark(modifier: Modifier = Modifier) {
-    Canvas(modifier.size(20.dp)) {
-        val stroke = size.width * 0.19f
-        val topLeft = Offset(stroke / 2, stroke / 2)
-        val arcSize = Size(size.width - stroke, size.height - stroke)
-        val style = Stroke(width = stroke, cap = StrokeCap.Butt)
-        drawArc(Color(0xFFEA4335), startAngle = -78f, sweepAngle = 92f, useCenter = false, topLeft = topLeft, size = arcSize, style = style)
-        drawArc(Color(0xFFFBBC05), startAngle = 168f, sweepAngle = 98f, useCenter = false, topLeft = topLeft, size = arcSize, style = style)
-        drawArc(Color(0xFF34A853), startAngle = 92f, sweepAngle = 74f, useCenter = false, topLeft = topLeft, size = arcSize, style = style)
-        drawArc(Color(0xFF4285F4), startAngle = 14f, sweepAngle = 76f, useCenter = false, topLeft = topLeft, size = arcSize, style = style)
-        drawLine(
-            color = Color(0xFF4285F4),
-            start = Offset(size.width / 2, size.height / 2),
-            end = Offset(size.width - stroke / 2, size.height / 2),
-            strokeWidth = stroke,
-            cap = StrokeCap.Butt,
-        )
-    }
+    Icon(
+        painter = painterResource(com.aegisvault.app.R.drawable.ic_google_g),
+        contentDescription = null,
+        modifier = modifier.size(20.dp),
+    )
 }
 
 /** "Continue with Google" — white pill per Google branding guidance. */

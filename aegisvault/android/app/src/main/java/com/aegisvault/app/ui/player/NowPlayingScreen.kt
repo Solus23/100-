@@ -18,14 +18,17 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.PlaylistPlay
@@ -93,6 +96,8 @@ fun NowPlayingScreen(
     onCycleSleepTimer: () -> Unit = {},
     onSmartQueue: () -> Unit = {},
     onToggleLoopPoint: () -> Unit = {},
+    onSelectAudioQuality: (String) -> Unit = {},
+    showPlaybackInfo: Boolean = false,
     modifier: Modifier = Modifier,
     /** Synced lyrics for the current track, or null when there is no .lrc. */
     lyrics: LrcParser.Lyrics? = null,
@@ -105,6 +110,7 @@ fun NowPlayingScreen(
 ) {
     val palette = NeumTheme.colors
     var showFx by remember { mutableStateOf(false) }
+    var showQuality by remember { mutableStateOf(false) }
     var showLyrics by remember { mutableStateOf(false) }
 
     // Liquid backdrop: the cover's dominant colour, extracted async (cached
@@ -271,6 +277,16 @@ fun NowPlayingScreen(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+        if (showPlaybackInfo && state.audioBitrateKbps != null) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "${state.audioBitrateKbps} kbps" +
+                    (state.audioCodec?.let { " \u00b7 $it" } ?: ""),
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.textTertiary,
+                textAlign = TextAlign.Center,
+            )
+        }
 
         Spacer(Modifier.height(20.dp))
 
@@ -354,6 +370,16 @@ fun NowPlayingScreen(
             )
             Spacer(Modifier.width(8.dp))
             NeumChip(
+                label = "Quality \u00b7 " + when (state.audioQualityPref) {
+                    "auto" -> "Auto"
+                    "original" -> "Original"
+                    else -> state.audioQualityPref + " kbps"
+                },
+                selected = showQuality || state.audioQualityPref != "auto",
+                onClick = { showQuality = !showQuality },
+            )
+            Spacer(Modifier.width(8.dp))
+            NeumChip(
                 label = if (state.sleepTimerMinutes > 0) {
                     "Sleep ${state.sleepTimerMinutes}m"
                 } else {
@@ -391,6 +417,53 @@ fun NowPlayingScreen(
                 onPresetChange = { preset -> effects.setPreset(preset) },
                 onVirtualizerChange = effects::setVirtualizer,
             )
+        }
+
+        if (showQuality) {
+            NeumSurface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                elevation = 6.dp,
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Audio quality",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = palette.textPrimary,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Auto adapts to your connection. Options are this track's actual renditions.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    QualityOptionRow(
+                        label = "Auto",
+                        selected = state.audioQualityPref == "auto",
+                    ) {
+                        onSelectAudioQuality("auto")
+                        showQuality = false
+                    }
+                    state.audioOptions.forEach { kbps ->
+                        QualityOptionRow(
+                            label = "$kbps kbps",
+                            selected = state.audioQualityPref == kbps.toString(),
+                        ) {
+                            onSelectAudioQuality(kbps.toString())
+                            showQuality = false
+                        }
+                    }
+                    QualityOptionRow(
+                        label = "Original",
+                        selected = state.audioQualityPref == "original",
+                    ) {
+                        onSelectAudioQuality("original")
+                        showQuality = false
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
         }
 
         if (showLyrics) {
@@ -519,6 +592,35 @@ fun QueueRow(
                 Spacer(Modifier.width(8.dp))
                 trailing()
             }
+        }
+    }
+}
+
+/** One selectable audio-quality row (\u226548dp target) in the quality panel. */
+@Composable
+private fun QualityOptionRow(label: String, selected: Boolean, onClick: () -> Unit) {
+    val palette = NeumTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (selected) palette.accent else palette.textPrimary,
+            modifier = Modifier.weight(1f),
+        )
+        if (selected) {
+            Icon(
+                imageVector = Icons.Outlined.Check,
+                contentDescription = "Selected",
+                tint = palette.accent,
+                modifier = Modifier.size(18.dp),
+            )
         }
     }
 }

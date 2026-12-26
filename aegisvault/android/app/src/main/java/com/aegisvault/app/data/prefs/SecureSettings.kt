@@ -32,8 +32,14 @@ class SecureSettings(context: Context) {
         val intruderAlerts: Boolean = false,
         /** Expose the vault as a system DocumentsProvider. */
         val virtualDrive: Boolean = true,
-        /** Preview the liquid sign-in flow (mock auth) before Firebase migration. */
-        val liquidAuthPreview: Boolean = false,
+        /**
+         * Liquid Login is the default first-launch flow (master upgrade):
+         * the manual preview toggle was removed and legacy stored values
+         * migrate to true on load. Kept as a field so the existing gate
+         * expressions (`authGateMandatory || liquidAuthPreview`) keep
+         * their meaning if the gate is ever made conditional again.
+         */
+        val liquidAuthPreview: Boolean = true,
         /**
          * Mandatory account authentication gate. Stays false until the
          * existing-owner migration completes (see FIREBASE_SETUP.md); only
@@ -44,6 +50,32 @@ class SecureSettings(context: Context) {
         val cacheLimitBytes: Long = 500L * 1024 * 1024,
         /** Transfers hold until the device is on Wi-Fi. Off by default. */
         val wifiOnlyTransfers: Boolean = false,
+        /**
+         * Streaming quality preferences (Settings -> Streaming Quality).
+         * Values are ladders: video "auto"|"144"|"240"|"360"|"480"|"720"|
+         * "1080"|"1440"|"2160"|"original"; music "auto"|"48"|"96"|"128"|
+         * "256"|"320"|"original" (kbps). "auto" = adaptive (Media3 track
+         * selection, optionally capped by Data Saver); "original" = never
+         * cap. Downloads always stay at original quality regardless.
+         */
+        val videoQualityWifi: String = "auto",
+        val videoQualityMobile: String = "auto",
+        val musicQualityWifi: String = "auto",
+        val musicQualityMobile: String = "auto",
+        /** Cap adaptive streaming (≈480p video / 96 kbps audio) on cellular. */
+        val dataSaver: Boolean = false,
+        /** Show the current rendition/bitrate in the players (diagnostics). */
+        val showPlaybackInfo: Boolean = false,
+        /**
+         * Generated-avatar configuration as compact JSON (see AvatarConfig).
+         * Blank = never customised (a deterministic default is generated
+         * from the account id instead). Synced per-account server-side.
+         */
+        val avatarConfigJson: String = "",
+        /** Favourite avatar configs, newline-joined compact JSON objects. */
+        val avatarFavorites: String = "",
+        /** A custom uploaded profile image replaces the generated avatar. */
+        val avatarCustom: Boolean = false,
         /** Transfers hold until the device is charging. Off by default. */
         val chargingOnlyTransfers: Boolean = false,
         /** Per-transfer bandwidth ceiling in bytes/second; 0 = unlimited. */
@@ -112,6 +144,13 @@ class SecureSettings(context: Context) {
     private val _state = MutableStateFlow(read())
     val state: StateFlow<State> = _state.asStateFlow()
 
+    init {
+        // One-time migration: converge a legacy stored `false` (the old
+        // manual preview toggle) to the new always-on default and persist
+        // it, so cold starts never flip-flop.
+        if (!_state.value.liquidAuthPreview) setLiquidAuthPreview(true)
+    }
+
     private fun read(): State = State(
         baseUrl = prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL,
         apiSecret = prefs.getString(KEY_API_SECRET, "") ?: "",
@@ -127,11 +166,20 @@ class SecureSettings(context: Context) {
         virtualDrive = prefs.getBoolean(KEY_VIRTUAL_DRIVE, true),
         cacheLimitBytes = prefs.getLong(KEY_CACHE_LIMIT, 500L * 1024 * 1024),
         wifiOnlyTransfers = prefs.getBoolean(KEY_WIFI_ONLY_TRANSFERS, false),
+        videoQualityWifi = prefs.getString(KEY_VIDEO_QUALITY_WIFI, "auto") ?: "auto",
+        videoQualityMobile = prefs.getString(KEY_VIDEO_QUALITY_MOBILE, "auto") ?: "auto",
+        musicQualityWifi = prefs.getString(KEY_MUSIC_QUALITY_WIFI, "auto") ?: "auto",
+        musicQualityMobile = prefs.getString(KEY_MUSIC_QUALITY_MOBILE, "auto") ?: "auto",
+        dataSaver = prefs.getBoolean(KEY_DATA_SAVER, false),
+        showPlaybackInfo = prefs.getBoolean(KEY_SHOW_PLAYBACK_INFO, false),
+        avatarConfigJson = prefs.getString(KEY_AVATAR_CONFIG, "") ?: "",
+        avatarFavorites = prefs.getString(KEY_AVATAR_FAVORITES, "") ?: "",
+        avatarCustom = prefs.getBoolean(KEY_AVATAR_CUSTOM, false),
         chargingOnlyTransfers = prefs.getBoolean(KEY_CHARGING_ONLY_TRANSFERS, false),
         transferRateLimitBytesPerSecond = prefs.getLong(KEY_TRANSFER_RATE_LIMIT, 0),
         downloadTreeUri = prefs.getString(KEY_DOWNLOAD_TREE_URI, "") ?: "",
         transferConcurrency = prefs.getInt(KEY_TRANSFER_CONCURRENCY, 3).coerceIn(1, 10),
-        liquidAuthPreview = prefs.getBoolean(KEY_LIQUID_AUTH_PREVIEW, false),
+        liquidAuthPreview = prefs.getBoolean(KEY_LIQUID_AUTH_PREVIEW, true),
         authGateMandatory = prefs.getBoolean(KEY_AUTH_GATE_MANDATORY, false),
         introCompleted = prefs.getBoolean(KEY_INTRO_COMPLETED, false),
         analyticsRange = prefs.getString(KEY_ANALYTICS_RANGE, "WEEK") ?: "WEEK",
@@ -167,6 +215,15 @@ class SecureSettings(context: Context) {
     val appLockInviteShown: Boolean get() = _state.value.appLockInviteShown
     val cacheLimitBytes: Long get() = _state.value.cacheLimitBytes
     val wifiOnlyTransfers: Boolean get() = _state.value.wifiOnlyTransfers
+    val videoQualityWifi: String get() = _state.value.videoQualityWifi
+    val videoQualityMobile: String get() = _state.value.videoQualityMobile
+    val musicQualityWifi: String get() = _state.value.musicQualityWifi
+    val musicQualityMobile: String get() = _state.value.musicQualityMobile
+    val dataSaver: Boolean get() = _state.value.dataSaver
+    val showPlaybackInfo: Boolean get() = _state.value.showPlaybackInfo
+    val avatarConfigJson: String get() = _state.value.avatarConfigJson
+    val avatarFavorites: String get() = _state.value.avatarFavorites
+    val avatarCustom: Boolean get() = _state.value.avatarCustom
     val chargingOnlyTransfers: Boolean get() = _state.value.chargingOnlyTransfers
     val transferRateLimitBytesPerSecond: Long get() = _state.value.transferRateLimitBytesPerSecond
     val downloadTreeUri: String get() = _state.value.downloadTreeUri
@@ -340,6 +397,64 @@ class SecureSettings(context: Context) {
         prefs.edit().putBoolean(KEY_WIFI_ONLY_TRANSFERS, enabled).apply()
         _state.value = _state.value.copy(wifiOnlyTransfers = enabled)
     }
+
+    fun setVideoQualityWifi(quality: String) {
+        val clean = cleanQuality(quality, VIDEO_QUALITIES)
+        prefs.edit().putString(KEY_VIDEO_QUALITY_WIFI, clean).apply()
+        _state.value = _state.value.copy(videoQualityWifi = clean)
+    }
+
+    fun setVideoQualityMobile(quality: String) {
+        val clean = cleanQuality(quality, VIDEO_QUALITIES)
+        prefs.edit().putString(KEY_VIDEO_QUALITY_MOBILE, clean).apply()
+        _state.value = _state.value.copy(videoQualityMobile = clean)
+    }
+
+    fun setMusicQualityWifi(quality: String) {
+        val clean = cleanQuality(quality, MUSIC_QUALITIES)
+        prefs.edit().putString(KEY_MUSIC_QUALITY_WIFI, clean).apply()
+        _state.value = _state.value.copy(musicQualityWifi = clean)
+    }
+
+    fun setMusicQualityMobile(quality: String) {
+        val clean = cleanQuality(quality, MUSIC_QUALITIES)
+        prefs.edit().putString(KEY_MUSIC_QUALITY_MOBILE, clean).apply()
+        _state.value = _state.value.copy(musicQualityMobile = clean)
+    }
+
+    fun setDataSaver(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DATA_SAVER, enabled).apply()
+        _state.value = _state.value.copy(dataSaver = enabled)
+    }
+
+    fun setShowPlaybackInfo(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_PLAYBACK_INFO, enabled).apply()
+        _state.value = _state.value.copy(showPlaybackInfo = enabled)
+    }
+
+    /** Effective video ladder value for the current network type. */
+    fun effectiveVideoQuality(onWifi: Boolean): String =
+        if (onWifi) videoQualityWifi else videoQualityMobile
+
+    fun setAvatarConfigJson(json: String) {
+        prefs.edit().putString(KEY_AVATAR_CONFIG, json).apply()
+        _state.value = _state.value.copy(avatarConfigJson = json)
+    }
+
+    fun setAvatarFavorites(favorites: List<String>) {
+        val joined = favorites.joinToString("\n")
+        prefs.edit().putString(KEY_AVATAR_FAVORITES, joined).apply()
+        _state.value = _state.value.copy(avatarFavorites = joined)
+    }
+
+    fun setAvatarCustom(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AVATAR_CUSTOM, enabled).apply()
+        _state.value = _state.value.copy(avatarCustom = enabled)
+    }
+
+    /** Effective music ladder value for the current network type. */
+    fun effectiveMusicQuality(onWifi: Boolean): String =
+        if (onWifi) musicQualityWifi else musicQualityMobile
 
     fun setChargingOnlyTransfers(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_CHARGING_ONLY_TRANSFERS, enabled).apply()
@@ -594,6 +709,28 @@ class SecureSettings(context: Context) {
         private const val KEY_APP_LOCK_LOCKED_UNTIL = "app_lock_locked_until_v1"
         private const val KEY_CACHE_LIMIT = "cache_limit_bytes"
         private const val KEY_WIFI_ONLY_TRANSFERS = "wifi_only_transfers"
+        private const val KEY_VIDEO_QUALITY_WIFI = "video_quality_wifi_v2"
+        private const val KEY_VIDEO_QUALITY_MOBILE = "video_quality_mobile_v2"
+        private const val KEY_MUSIC_QUALITY_WIFI = "music_quality_wifi_v2"
+        private const val KEY_MUSIC_QUALITY_MOBILE = "music_quality_mobile_v2"
+        private const val KEY_DATA_SAVER = "data_saver_v2"
+        private const val KEY_SHOW_PLAYBACK_INFO = "show_playback_info_v1"
+        private const val KEY_AVATAR_CONFIG = "avatar_config_json_v1"
+        private const val KEY_AVATAR_FAVORITES = "avatar_favorites_v1"
+        private const val KEY_AVATAR_CUSTOM = "avatar_custom_v1"
+
+        /** Video quality ladders accepted from the UI (stored verbatim). */
+        val VIDEO_QUALITIES = listOf(
+            "auto", "144", "240", "360", "480", "720", "1080", "1440", "2160", "original",
+        )
+
+        /** Music quality ladders (kbps) accepted from the UI. */
+        val MUSIC_QUALITIES = listOf("auto", "48", "96", "128", "256", "320", "original")
+
+        private fun cleanQuality(value: String, ladder: List<String>): String {
+            val clean = value.trim().lowercase()
+            return if (clean in ladder) clean else "auto"
+        }
         private const val KEY_CHARGING_ONLY_TRANSFERS = "charging_only_transfers"
         private const val KEY_TRANSFER_RATE_LIMIT = "transfer_rate_limit_bps"
         private const val KEY_DOWNLOAD_TREE_URI = "download_tree_uri"

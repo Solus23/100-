@@ -82,6 +82,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -124,6 +125,7 @@ fun ProfileScreen(
     onSelectTheme: (ThemeMode) -> Unit,
     onBack: () -> Unit,
     onReplayOnboarding: () -> Unit = {},
+    onOpenAvatarStudio: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -180,8 +182,20 @@ fun ProfileScreen(
                 AccountHeaderCard(
                     state = state,
                     palette = palette,
+                    generatedAvatar = if (container.settings.avatarConfigJson.isNotBlank()) {
+                        com.aegisvault.app.ui.avatar.AvatarConfig.fromJson(container.settings.avatarConfigJson)
+                    } else {
+                        null
+                    },
+                    defaultAvatar = com.aegisvault.app.ui.avatar.AvatarStore.resolve(container, state.user?.uid),
+                    customAvatar = if (container.settings.avatarCustom) {
+                        com.aegisvault.app.ui.avatar.AvatarStore.loadCustomBitmap(androidx.compose.ui.platform.LocalContext.current)
+                    } else {
+                        null
+                    },
                     onEditName = { showNameDialog = true },
                     onChangePassword = { showPasswordDialog = true },
+                    onOpenAvatarStudio = onOpenAvatarStudio,
                 )
             }
             item {
@@ -453,27 +467,61 @@ private fun StatTile(value: String, label: String, palette: NeumPalette, modifie
     }
 }
 
-/** Circular avatar: provider photo when available, initials otherwise. */
+/** Circular avatar: custom photo > generated avatar (customised, then the
+ *  deterministic account default) > provider photo > initials. */
 @Composable
-private fun ProfileAvatar(user: AuthUser?, palette: NeumPalette, size: androidx.compose.ui.unit.Dp) {
+private fun ProfileAvatar(
+    user: AuthUser?,
+    palette: NeumPalette,
+    size: androidx.compose.ui.unit.Dp,
+    generated: com.aegisvault.app.ui.avatar.AvatarConfig? = null,
+    defaultGenerated: com.aegisvault.app.ui.avatar.AvatarConfig? = null,
+    custom: androidx.compose.ui.graphics.ImageBitmap? = null,
+    onClick: (() -> Unit)? = null,
+) {
+    val clickModifier = if (onClick != null) {
+        Modifier.clickable(onClick = onClick)
+    } else {
+        Modifier
+    }
     Box(
-        modifier = Modifier
+        modifier = clickModifier
             .size(size)
             .clip(CircleShape)
             .background(palette.accentSoft)
-            .semantics { contentDescription = "Profile picture" },
+            .semantics {
+                contentDescription = if (onClick != null) {
+                    "Profile picture. Open Avatar Studio"
+                } else {
+                    "Profile picture"
+                }
+                if (onClick != null) role = androidx.compose.ui.semantics.Role.Button
+            },
         contentAlignment = Alignment.Center,
     ) {
         val photo = user?.photoUrl?.takeIf { it.isNotBlank() }
-        if (photo != null) {
-            AsyncImage(
+        when {
+            custom != null -> androidx.compose.foundation.Image(
+                bitmap = custom,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+            )
+            generated != null -> com.aegisvault.app.ui.avatar.VaultAvatar(
+                config = generated,
+                modifier = Modifier.fillMaxSize(),
+            )
+            photo != null -> AsyncImage(
                 model = photo,
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
             )
-        } else {
-            Text(
+            defaultGenerated != null && user != null -> com.aegisvault.app.ui.avatar.VaultAvatar(
+                config = defaultGenerated,
+                modifier = Modifier.fillMaxSize(),
+            )
+            else -> Text(
                 text = profileInitials(user),
                 style = MaterialTheme.typography.titleLarge,
                 color = palette.accent,
@@ -556,8 +604,12 @@ private fun formatSpeed(bps: Long?): String =
 private fun AccountHeaderCard(
     state: ProfileViewModel.UiState,
     palette: NeumPalette,
+    generatedAvatar: com.aegisvault.app.ui.avatar.AvatarConfig? = null,
+    defaultAvatar: com.aegisvault.app.ui.avatar.AvatarConfig? = null,
+    customAvatar: androidx.compose.ui.graphics.ImageBitmap? = null,
     onEditName: () -> Unit,
     onChangePassword: () -> Unit,
+    onOpenAvatarStudio: () -> Unit = {},
 ) {
     val user = state.user
     val displayName = user?.displayName?.takeIf { it.isNotBlank() }
@@ -567,7 +619,15 @@ private fun AccountHeaderCard(
 
     SectionCard(title = "Account", palette = palette) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            ProfileAvatar(user = user, palette = palette, size = 72.dp)
+            ProfileAvatar(
+                user = user,
+                palette = palette,
+                size = 72.dp,
+                generated = generatedAvatar,
+                defaultGenerated = defaultAvatar,
+                custom = customAvatar,
+                onClick = onOpenAvatarStudio,
+            )
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(

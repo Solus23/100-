@@ -124,14 +124,35 @@ class AppContainer(context: Context) {
         )
     }
 
+    /** UID of the signed-in, email-verified Firebase user, if any. */
+    private fun verifiedFirebaseUid(): String? =
+        if (authProvider.kind != com.aegisvault.app.auth.ProviderKind.FIREBASE) {
+            null
+        } else {
+            authProvider.currentUser()?.takeIf { it.emailVerified }?.uid?.takeIf { it.isNotBlank() }
+        }
+
+    /**
+     * Stored backend access token for the verified Firebase user — their
+     * own account only, so a leftover session from a previous account is
+     * never presented — even just past expiry: the OkHttp authenticator
+     * renews single-flight and retries once on a 401.
+     */
+    private fun sessionTokenForVerifiedUser(): String? {
+        val uid = verifiedFirebaseUid() ?: return null
+        return authSessions.storedBackendAccessTokenFor(uid) ?: authSessions.validAccessTokenFor(uid)
+    }
+
     /**
      * Authorization header for vault routes, read fresh on every call.
      *
      * Prefers the stored TELEVAULT backend session token whenever one
      * exists — even just past expiry, because the OkHttp authenticator
-     * renews single-flight and retries once on a 401. Falls back to the
-     * legacy shared secret only when no backend session is stored
-     * (mock/demo sign-ins, pre-migration installs). Never returns a mock
+     * renews single-flight and retries once on a 401. A verified Firebase
+     * user NEVER falls back to the legacy shared secret (see the empty
+     * header path in the body); the secret is presented only with no
+     * verified Firebase identity (mock/demo sign-ins, secret-only
+     * pre-migration installs). Never returns a mock
      * token: the bridge would (rightly) reject it.
      *
      * Deploy order matters: the bridge must be redeployed with
@@ -139,25 +160,44 @@ class AppContainer(context: Context) {
      * installed, or vault calls 401 until the deploy lands (no data is
      * affected by a 401 — files and keys are untouched).
      */
-    fun vaultBearer(): String {
-        if (authProvider.kind == com.aegisvault.app.auth.ProviderKind.FIREBASE) {
-            // Present the stored backend session token even when it has
-            // just expired: the OkHttp authenticator then renews
-            // single-flight and retries the call once on a 401. The old
-            // behaviour (valid-token-or-legacy-secret) silently swapped an
-            // expired session for the legacy secret — invisible while
-            // AUTH_REQUIRED=false, a hard 401 on every vault call after
-            // the migration flip, with no renewal path anywhere.
-            authSessions.storedBackendAccessToken()?.let { return "Bearer $it" }
-            authSessions.validAccessToken()?.let { return "Bearer $it" }
-        }
-        return "Bearer ${settings.apiSecret}"
+    fun vaultBearer(): String = selectVaultBearer(
+        providerKind = authProvider.kind,
+        verifiedUid = verifiedFirebaseUid(),
+        sessionTokenForVerifiedUser = sessionTokenForVerifiedUser(),
+        legacySecret = settings.apiSecret,
+    )
+
+    /**
+     * True when this install holds any credential the bridge will accept:
+     * a verified Firebase identity (backend session stored, or exchangeable
+     * on demand) or, without one, the legacy shared secret.
+     * Fresh-install UI that used to key off the secret
+     * alone (connection probe, "server set up" checks, the existing-vault
+     * setup guard) must ask here instead, or a signed-in phone with no
+     * secret typed yet reads as unconfigured — and the setup guard reads as
+     * "no vault on the server", which is how a replacement master key got
+     * minted over an existing vault.
+     */
+    fun hasUsableCredential(): Boolean {
+        // A verified Firebase user can always obtain a backend session on
+        // demand (sign-in exchange, refresh rotation, authenticator
+        // retry), so the install counts as configured even in the window
+        // before the first exchange lands. Without a verified identity,
+        // a stored session token or the legacy secret is the credential.
+        if (verifiedFirebaseUid() != null) return true
+        return probeToken(
+            authSessions.storedBackendAccessToken() ?: authSessions.validAccessToken(),
+            settings.apiSecret,
+        ) != null
     }
 
     /**
-     * True when the liquid sign-in gate stands in front of vault unlock:
-     * mandatory after owner migration, or while the demo preview is on.
-     * Default false — existing PIN unlock flow is untouched until then.
+     * True when the liquid sign-in gate stands in front of vault unlock.
+     * Liquid Login is the default first-launch flow (the preview toggle
+     * was removed and legacy values migrate to true in SecureSettings);
+     * late owner-migration installs also set authGateMandatory. The vault
+     * PIN unlock stays behind the gate either way — signing in restores
+     * the session, it never replaces the encryption-key unlock.
      */
     val authGateActive: Boolean
         get() = settings.state.value.authGateMandatory || settings.state.value.liquidAuthPreview
@@ -166,7 +206,7 @@ class AppContainer(context: Context) {
         NetworkModule(
             settings,
             tokenRefresher = { authViewModel.refreshAccessToken() },
-            currentAccessToken = { authSessions.storedBackendAccessToken() },
+            currentAccessToken = { sessionTokenForVerifiedUser() },
         )
     }
     /**
@@ -688,13 +728,37 @@ class AppContainer(context: Context) {
         // leaving the status stuck at Checking, which in turn suppresses
         // every later auto-probe (the Vault screen skips while Checking).
         // The per-call timeout below bounds the wait itself.
-        val secret = settings.apiSecret
-        if (secret.isBlank()) {
-            return@withContext ConnectionStatus.Broken("No secret saved yet. Add it in Settings.")
+        // Session-first, like every vault call (see vaultBearer): a fresh
+        // install that just signed in with Google has a backend session but
+        // no legacy secret yet, and the probe must not report that as a
+        // broken token. A verified Firebase user with no stored session
+        // (sign-in exchange transiently failed, or it expired with no
+        // refresh token left) renews/exchanges on demand here — the legacy
+        // secret is never substituted for a signed-in account. Without a
+        // verified identity the legacy secret remains the credential.
+        val verifiedUid = verifiedFirebaseUid()
+        var token = sessionTokenForVerifiedUser()
+        if (token == null && verifiedUid != null) {
+            token = authViewModel.freshAccessToken()
         }
-        if (secret.any { it.code < 0x20 || it.code > 0x7E }) {
+        if (token == null && verifiedUid == null) {
+            token = probeToken(
+                authSessions.storedBackendAccessToken() ?: authSessions.validAccessToken(),
+                settings.apiSecret,
+            )
+        }
+        if (token.isNullOrBlank()) {
             return@withContext ConnectionStatus.Broken(
-                "The secret contains characters that can't be sent. Use plain ASCII only.",
+                if (verifiedUid != null) {
+                    "Your sign-in couldn't be refreshed. Sign in again, then tap Retry."
+                } else {
+                    "No sign-in or secret on this phone yet. Sign in, or add the server secret in Settings."
+                },
+            )
+        }
+        if (token.any { it.code < 0x20 || it.code > 0x7E }) {
+            return@withContext ConnectionStatus.Broken(
+                "The credential contains characters that can't be sent. Use plain ASCII only.",
             )
         }
         val started = System.currentTimeMillis()
@@ -702,7 +766,7 @@ class AppContainer(context: Context) {
         runCatching {
             val request = okhttp3.Request.Builder()
                 .url(url)
-                .header("Authorization", "Bearer $secret")
+                .header("Authorization", "Bearer $token")
                 .get()
                 .build()
             val call = httpClient.newCall(request)
@@ -798,7 +862,23 @@ class AppContainer(context: Context) {
             positionProvider = { id -> settings.playbackPosition(id)?.positionMs ?: 0L },
             positionSaver = { id, pos, dur -> settings.savePlaybackPosition(id, pos, dur) },
             splitGroupOf = { item -> repository.splitGroupOf(item) },
+            musicQualityProvider = { settings.effectiveMusicQuality(isOnWifi()) },
+            musicQualitySaver = { quality ->
+                if (isOnWifi()) settings.setMusicQualityWifi(quality)
+                else settings.setMusicQualityMobile(quality)
+            },
+            dataSaverProvider = { settings.dataSaver },
         )
+    }
+
+    /** True on Wi-Fi/Ethernet; cellular and unknown count as mobile data. */
+    private fun isOnWifi(): Boolean {
+        val manager = appContext.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager ?: return true
+        val network = manager.activeNetwork ?: return true
+        val caps = manager.getNetworkCapabilities(network) ?: return true
+        return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
     }
 
     /**
@@ -834,6 +914,47 @@ class AppContainer(context: Context) {
         /** Transfer-history rows kept (tracker cap mirrors this). */
         const val HISTORY_KEEP = 100
     }
+}
+
+/**
+ * Credential a connection probe (or configured-check) should present:
+ * the backend session token when this install has one, else the legacy
+ * shared secret, else null. Blank values never count as a credential —
+ * presenting `Bearer ` is what produced the raw server 401 that read as
+ * an API-token mismatch on fresh installs. Pure so the fresh-install
+ * cases are unit-testable without a device.
+ */
+internal fun probeToken(sessionToken: String?, secret: String): String? =
+    sessionToken?.takeIf { it.isNotBlank() } ?: secret.takeIf { it.isNotBlank() }
+
+/**
+ * Pure vault-bearer selection behind [AppContainer.vaultBearer], pinned by
+ * unit tests for the fresh-install cases:
+ *
+ *  - Firebase + verified user + stored session token (even just expired —
+ *    the OkHttp authenticator renews single-flight and retries once):
+ *    `Bearer <session token>`.
+ *  - Firebase + verified user + NO stored session (fresh install whose
+ *    exchange is in flight or transiently failed): EMPTY header. The
+ *    legacy secret is never substituted for the account session; the
+ *    resulting 401 drives the authenticator's exchange/refresh + retry.
+ *    Presenting the secret here is exactly what produced the
+ *    "Bearer secret rejected" failure after reinstall: the secret is
+ *    blank on a fresh install, or stale/wrong if the user typed one.
+ *  - No verified Firebase identity (mock/demo, secret-only installs):
+ *    the legacy secret, as before.
+ */
+internal fun selectVaultBearer(
+    providerKind: com.aegisvault.app.auth.ProviderKind,
+    verifiedUid: String?,
+    sessionTokenForVerifiedUser: String?,
+    legacySecret: String,
+): String {
+    if (providerKind == com.aegisvault.app.auth.ProviderKind.FIREBASE) {
+        sessionTokenForVerifiedUser?.takeIf { it.isNotBlank() }?.let { return "Bearer $it" }
+        if (!verifiedUid.isNullOrBlank()) return ""
+    }
+    return "Bearer $legacySecret"
 }
 
 /**

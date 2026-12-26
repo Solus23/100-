@@ -23,6 +23,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.BugReport
@@ -374,7 +376,7 @@ fun SettingsScreen(
                     val (label, pillColor) = when (val c = connection) {
                         is ConnectionStatus.Online -> "Online" to palette.success
                         ConnectionStatus.Checking -> "Checking" to palette.textTertiary
-                        ConnectionStatus.Unauthorized -> "Secret rejected" to palette.danger
+                        ConnectionStatus.Unauthorized -> "Sign-in rejected" to palette.danger
                         is ConnectionStatus.Broken -> "Problem" to palette.danger
                         ConnectionStatus.Unknown -> "Not tested" to palette.textTertiary
                     }
@@ -395,7 +397,7 @@ fun SettingsScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         ConnectionStatus.Unauthorized -> Text(
-                            text = "Check the API secret",
+                            text = "Check your sign-in or API secret",
                             style = MaterialTheme.typography.labelSmall,
                             color = palette.danger,
                         )
@@ -429,18 +431,6 @@ fun SettingsScreen(
                     subtitle = "Wraps the vault key for fingerprint",
                     checked = state.biometric,
                     onCheckedChange = viewModel::setBiometric,
-                )
-                NeumDivider(Modifier.padding(vertical = 12.dp))
-                ToggleRow(
-                    icon = Icons.Outlined.WaterDrop,
-                    title = "Liquid sign-in preview",
-                    subtitle = if (state.liquidAuthPreview) {
-                        "Sign-in stands in front of vault unlock"
-                    } else {
-                        "Try the new sign-in flow"
-                    },
-                    checked = state.liquidAuthPreview,
-                    onCheckedChange = viewModel::setLiquidAuthPreview,
                 )
                 if (state.showAccountSignOut) {
                     Row(
@@ -531,6 +521,15 @@ fun SettingsScreen(
                             )
                         }
                     }
+                    // The vault PIN and App Lock are different layers: this one
+                    // wraps the encryption keys; App Lock is an optional,
+                    // separate entry gate. Say so where users change it.
+                    Text(
+                        text = "The vault PIN wraps your encryption keys. App Lock is a separate, optional lock \u2014 changing one never changes the other.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textTertiary,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                     Spacer(Modifier.height(10.dp))
                     NeumButton(
                         text = "Update PIN",
@@ -733,6 +732,85 @@ fun SettingsScreen(
                         )
                     }
                 }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        // --- streaming quality -------------------------------------------
+        SectionLabel("STREAMING")
+        NeumSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            elevation = 8.dp,
+        ) {
+            Column(Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Outlined.Speed,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Streaming quality",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.textPrimary,
+                        )
+                        Text(
+                            text = "Playback only — downloads always keep the original file.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textTertiary,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                QualityRow(
+                    label = "Video on Wi-Fi",
+                    options = com.aegisvault.app.data.prefs.SecureSettings.VIDEO_QUALITIES,
+                    display = { if (it == "auto") "Auto" else if (it == "original") "Original" else it + "p" },
+                    selected = state.videoQualityWifi,
+                    onPick = viewModel::setVideoQualityWifi,
+                )
+                QualityRow(
+                    label = "Video on mobile data",
+                    options = com.aegisvault.app.data.prefs.SecureSettings.VIDEO_QUALITIES,
+                    display = { if (it == "auto") "Auto" else if (it == "original") "Original" else it + "p" },
+                    selected = state.videoQualityMobile,
+                    onPick = viewModel::setVideoQualityMobile,
+                )
+                QualityRow(
+                    label = "Music on Wi-Fi",
+                    options = com.aegisvault.app.data.prefs.SecureSettings.MUSIC_QUALITIES,
+                    display = { if (it == "auto") "Auto" else if (it == "original") "Original" else it + " kbps" },
+                    selected = state.musicQualityWifi,
+                    onPick = viewModel::setMusicQualityWifi,
+                )
+                QualityRow(
+                    label = "Music on mobile data",
+                    options = com.aegisvault.app.data.prefs.SecureSettings.MUSIC_QUALITIES,
+                    display = { if (it == "auto") "Auto" else if (it == "original") "Original" else it + " kbps" },
+                    selected = state.musicQualityMobile,
+                    onPick = viewModel::setMusicQualityMobile,
+                )
+                HorizontalDivider(color = palette.shadow)
+                Spacer(Modifier.height(6.dp))
+                ToggleRow(
+                    icon = Icons.Outlined.CloudOff,
+                    title = "Data saver",
+                    subtitle = "Caps Auto streaming on mobile data (\u2248480p video, 96 kbps audio)",
+                    checked = state.dataSaver,
+                    onCheckedChange = viewModel::setDataSaver,
+                )
+                ToggleRow(
+                    icon = Icons.Outlined.Info,
+                    title = "Playback info",
+                    subtitle = "Show the current rendition in the players",
+                    checked = state.showPlaybackInfo,
+                    onCheckedChange = viewModel::setShowPlaybackInfo,
+                )
             }
         }
 
@@ -1099,6 +1177,40 @@ private fun ThemeSwatch(
             }
         }
     }
+}
+
+/** One horizontally-scrolling ladder of streaming-quality choices. */
+@Composable
+private fun QualityRow(
+    label: String,
+    options: List<String>,
+    display: (String) -> String,
+    selected: String,
+    onPick: (String) -> Unit,
+) {
+    val palette = NeumTheme.colors
+    Text(
+        text = label,
+        style = MaterialTheme.typography.bodyMedium,
+        fontWeight = FontWeight.Medium,
+        color = palette.textPrimary,
+    )
+    Spacer(Modifier.height(6.dp))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        options.forEach { option ->
+            NeumChip(
+                label = display(option),
+                selected = selected == option,
+                onClick = { onPick(option) },
+            )
+        }
+    }
+    Spacer(Modifier.height(14.dp))
 }
 
 @Composable

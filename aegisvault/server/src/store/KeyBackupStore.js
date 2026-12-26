@@ -135,7 +135,12 @@ function rowToRecord(row, prefix = '') {
 export function createPostgresKeyBackupStore(pool) {
   let schemaPromise = null;
   const ensureSchema = () => {
-    schemaPromise ??= pool.query(KEY_BACKUP_TABLE_DDL).then(() => undefined);
+    schemaPromise ??= (async () => {
+      await pool.query(KEY_BACKUP_TABLE_DDL);
+      // RLS on, no policies: anon/authenticated PostgREST roles are denied;
+      // the bridge's postgres/service_role connection (BYPASSRLS) is not.
+      await pool.query('ALTER TABLE vault_key_backup ENABLE ROW LEVEL SECURITY');
+    })();
     return schemaPromise;
   };
 

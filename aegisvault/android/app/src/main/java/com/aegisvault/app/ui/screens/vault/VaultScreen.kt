@@ -131,6 +131,8 @@ fun VaultScreen(
     onOpenProfile: () -> Unit = {},
     profileInitials: String = "",
     profilePhotoUrl: String? = null,
+    avatarConfig: com.aegisvault.app.ui.avatar.AvatarConfig? = null,
+    avatarCustom: androidx.compose.ui.graphics.ImageBitmap? = null,
 ) {
     LaunchedEffect(Unit) {
         // The channel is the ViewModel's only out-of-band channel; nothing else
@@ -161,7 +163,11 @@ fun VaultScreen(
     }
     val connection by connectionFlow.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    val serverConfigured = container?.settings?.state?.value?.isConfigured ?: true
+    // A signed-in backend session counts as configured too: on a fresh
+    // install the legacy secret is blank until typed, and keying this off
+    // the secret alone showed "Server not set up" over a working vault.
+    val serverConfigured = (container?.settings?.state?.value?.isConfigured ?: true) ||
+        (container?.hasUsableCredential() == true)
 
     var gridMode by remember { mutableStateOf(true) }
     var actionTarget by remember { mutableStateOf<VaultItem?>(null) }
@@ -296,7 +302,19 @@ fun VaultScreen(
                 }
                 NeumCircleButton(diameter = 42.dp, onClick = onOpenProfile) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        if (profilePhotoUrl != null) {
+                        if (avatarCustom != null) {
+                            androidx.compose.foundation.Image(
+                                bitmap = avatarCustom,
+                                contentDescription = "Your profile",
+                                modifier = Modifier.fillMaxSize().clip(CircleShape),
+                                contentScale = ContentScale.Crop,
+                            )
+                        } else if (avatarConfig != null) {
+                            com.aegisvault.app.ui.avatar.VaultAvatar(
+                                config = avatarConfig,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else if (profilePhotoUrl != null) {
                             AsyncImage(
                                 model = profilePhotoUrl,
                                 contentDescription = "Your profile",
@@ -700,7 +718,7 @@ fun VaultScreen(
             !serverConfigured ->
                 "Server not set up" to "Add your server address and secret in Settings to start uploading."
             connection is ConnectionStatus.Unauthorized ->
-                "Secret rejected" to "The server is reachable but didn't accept your secret. Re-enter it in Settings."
+                "Sign-in rejected" to "The server is reachable but didn't accept your sign-in. Sign in again, or re-enter your secret in Settings."
             connection is ConnectionStatus.Broken ->
                 "Can't reach your vault" to (connection as ConnectionStatus.Broken).reason
             backup.error != null ->

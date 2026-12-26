@@ -456,3 +456,149 @@ the same PR) against the live bridge:
   re-verification.
 - `AUTH_REQUIRED` unchanged (still pending runbook gates in
   `docs/AUTH_OWNER_MIGRATION.md`).
+
+
+## Master Upgrade (sections 1–19) — `arena/26202a43-100` @ `73ca4a9`
+
+Audit first: `docs/MASTER_UPGRADE_AUDIT.md` (§1, written before any code
+changes). Implementation CI-verified; device/live checks BLOCKED where
+noted (no device/emulator or owner credentials in the sandbox).
+
+| Area | Status | Evidence |
+|---|---|---|
+| §2 Frame steppers: in-flow band above a Compose transport (stock PlayerView controller disabled), real `Format.frameRate`, ≥48dp, paused-only | CI VERIFIED | `MediaViewerScreen.kt`; `FrameStepTest` (unit); device: PENDING |
+| §3 Security simplification: single vault-PIN prompt verified (wraps keys — retained by design); App Lock separate/optional; PIN-layering caption in Settings. No key/PIN deletion or re-wrap migration needed | CI VERIFIED (automated) | unlock/AppLock screens audited; crypto untouched |
+| §4 App Lock 60 s invitation bottom sheet (already implemented pre-upgrade: accumulator + eligibility + persisted once + Profile → Security) | CI VERIFIED (automated) | `AppLockInviteAccumulator`, `AppLockInviteSheet`; device: PENDING |
+| §5 Liquid Login default first-launch flow; legacy preview toggle migrated to always-on and removed from Settings; onboarding → Liquid ordering preserved; renewal race fixes untouched | CI VERIFIED (automated) | `SecureSettings` migration; AppContainer/NavHost expressions unchanged; device: PENDING |
+| §6 Premium Liquid Login (pre-existing) + official Google G vector drawable replacing hand-drawn Canvas arcs | CI VERIFIED | `res/drawable/ic_google_g.xml`; auth flow unchanged |
+| §7 Onboarding pager (pre-existing: parallax, progress, Skip/Back/Get Started, replay from Settings, persisted completion, reduced motion) | CI VERIFIED (automated) | `TeleVaultIntroScreen.kt`; final label aligned to spec |
+| §8 Avatar system: 76,441,190,400 indexed combinations, 10 Canvas styles, studio (randomise/favourites/custom photo/export), per-account sync `GET/PUT /auth/avatar`, compact JSON config | CI VERIFIED | `AvatarConfigTest` (count/round-trip/clamp/random); device: PENDING |
+| §9 Video quality ladder (Auto/144p…2160p/Original) over *actual* stream tracks only; position/audio/subs preserved; persisted per network | CI VERIFIED (automated) | track-override merge in both selectors; quality chip hidden for single-track streams |
+| §10 Music quality ladder (Auto/48…320 kbps/Original) over actual renditions; measured-bitrate labels only | CI VERIFIED (automated) | `PlaybackController.selectAudioQuality`; NowPlaying panel |
+| §11 Adaptive Auto: Media3 adaptive selection + Data-Saver caps (480p/96 kbps on mobile); anti-flap handled by ExoPlayer's bandwidth-aware selector | CI VERIFIED (automated) | honest scope: single-track progressive streams have one rendition |
+| §12 Settings → Streaming Quality (per-network video/music, Data Saver, playback info); downloads unaffected (always original) | CI VERIFIED (automated) | `SecureSettings` ladders + Settings section |
+| §13 Encrypted adaptive pipeline: variant/job metadata + authenticated manifest + worker lifecycle. Server FFmpeg transcoding **not** claimed: the bridge holds only E2E ciphertext (no keys server-side) — renditions must be client-generated encrypted items or a non-E2E deployment | CI VERIFIED (metadata/jobs); transcoding BLOCKED by architecture | `/media` routes; `mediaWorker` honest terminal states; 7 new server tests |
+| §14 Idempotent additive PG migrations (`user_avatars`, `vault_item_variants`, `media_processing_jobs`; tables before indexes; no drops) | CI VERIFIED | real-PG CI (246 pass, skipped 0 assertion); fresh + existing DB paths |
+| §15 `AUTH_REQUIRED` unchanged (still NOT READY per `docs/AUTH_OWNER_MIGRATION.md` gates) | UNCHANGED | no auth weakening; no embedded tokens |
+| §16 Performance: APK 33,390,987 B → 33,539,357 B (+0.44%); Canvas avatars render on demand; no new permissions/deps | CI VERIFIED | apk-latest asset updated 2026-12-26T14:49:19Z |
+
+- Backend CI `51962806784` success (246 pass / 0 fail / real-PG
+  assertion); Android CI `51963268035` success (`testDebugUnitTest` +
+  `assembleDebug`). Render deploy NOT performed (branch is not the
+  deployment branch; PR opened for owner review per §18).
+- Blocked (owner/device only): on-device visual QA of player/avatar/
+  Liquid changes, live Google sign-in, authenticated vault smoke,
+  Render redeploy + migration log check, §15 AUTH_REQUIRED gates.
+
+## Fresh-install token error fix (2026-12-26)
+
+Report: complete uninstall + latest APK → app reports an API-token error.
+Audit found no literal token-mismatch string; the failing credential was
+the **legacy vault secret**, demanded by paths that ignored the backend
+session a fresh Google sign-in had just stored (uninstall wipes
+EncryptedSharedPreferences/Keystore, so no secret/session survives).
+
+| Area | Status | Evidence |
+|---|---|---|
+| `probeConnection()` session-first (was secret-only → "No secret saved yet"/"Secret rejected" after Google sign-in) | CI VERIFIED (automated) | `AppContainer.probeToken` + `ProbeTokenTest` |
+| Setup guard `probeExistingVault()` session-aware (blank secret returned UNKNOWN → guard bypassed → new-key-over-vault risk) | CI VERIFIED (automated) | `UnlockViewModel`; `hasUsableCredential()` |
+| Settings test + Vault "server configured" accept a stored session | CI VERIFIED (automated) | `SettingsViewModel`, `VaultScreen` |
+| 401/403 mapped to sign-in-vs-secret wording; no raw server token text, no token values logged | CI VERIFIED | `ApiResult.httpFailureMessage`, `MasterKeyBackupService`, `NetworkErrorMessagesTest` |
+
+- No server change; `AUTH_REQUIRED` unchanged (false). No keys, envelopes,
+  Telegram config, or accounts touched. Master key remains recoverable via
+  the existing server envelope (vault PIN wrap / recovery key) — restore
+  path unchanged.
+- Device fresh-install verification PENDING (no device/emulator in
+  sandbox): uninstall → install → Google sign-in → restore with vault PIN
+  → existing files open. APK-vs-backend skew note: PR #14 (Master) still
+  open — deployed backend lacks `/auth/avatar`/media-variant routes
+  (best-effort/fail-closed in the app); merging PR #14 deploys them.
+
+## Fresh-install bearer-token + Supabase RLS fix (2026-12-26, `50cf013`/`e853557`)
+
+Bearer audit (APK `49ef246`, PR #14 OPEN, Render branch
+`arena/6a310c89-100` @ `0ca7234`): verified Firebase users could still
+fall back to the legacy shared secret when no backend session was
+stored, any account's leftover session token was presentable, and
+401s surfaced raw server auth text. Root `render.yaml` also lacked
+`FIREBASE_PROJECT_ID` (present only in the subdir blueprint), so
+`/auth/session` could answer 501 `AUTH_NOT_CONFIGURED` — live
+`vault_accounts`/`vault_sessions` are empty, consistent with no
+successful exchange yet. Fixes: uid-scoped session bearer
+(`storedBackendAccessTokenFor`/`validAccessTokenFor`), empty-header
+→ authenticator exchange/refresh + one retry for verified users
+(never legacy substitution), probe renews on demand,
+`authFailureMessage` mapping (missing / expired-or-rejected /
+wrong-secret), root blueprint gains `FIREBASE_PROJECT_ID` +
+`AUTH_REQUIRED=false`. Session fixes `7e4413f`/`ac98918` preserved;
+`AUTH_REQUIRED` unchanged.
+
+Supabase RLS (project `og-host`): enabled RLS on `vault_tombstones`,
+`vault_accounts`, `vault_key_backup`, `vault_items`, `vault_sessions`
+with no policies (Firebase UIDs ≠ Supabase `auth.uid()`); revoked
+anon/authenticated grants (authenticated previously held SELECT on
+all five); postgres/service_role BYPASSRLS keeps backend access.
+Migration `aegisvault/server/migrations/20261226_enable_vault_rls.sql`
+applied live and verified (RLS on ×5, zero anon/authenticated
+grants, backend reads OK); embedded store DDL enables RLS on boot;
+`schema.sql` mirrored. Ownership audit: only media-variant routes
+enforce `owner_id` today — per-endpoint ownership remains gated on
+the owner migration/`AUTH_REQUIRED` flip (unchanged, NOT READY).
+
+CI `e853557`: backend `51968472786`+`51968479418` success (249 pass,
+real-PG RLS test, 0 skipped locally via embedded PostgreSQL too);
+Android/APK `51968472763`+`51968479565` success. Device fresh-install
+authenticated check still PENDING (no device/emulator or owner
+credentials in sandbox) — not claimed verified.
+
+### Fresh-install "Bearer secret rejected" trace (`b76936a`)
+
+Exact-string search: no backend or HEAD-client literal "Bearer secret
+rejected" exists. At `49ef246` the Android connection status titled
+HTTP 401 `Unauthorized` as "Secret rejected" (`SettingsScreen.kt:379`,
+`VaultScreen.kt:717`) over the deployed backend's 401 (`Invalid vault
+API secret`, `middleware/auth.js:18`, via `sessionAuth.js` transitional
+fallthrough on `GET /health?deep=1`). At `49ef246` the probe presented
+ONLY the legacy secret and `vaultBearer()` fell back to it whenever no
+session was stored — on a fresh install that is blank or stale, so the
+probe/vault calls 401. Credential type presented then: legacy secret
+(never a session token, because none was ever established).
+
+Why no session was ever established (live evidence 2026-12-26):
+`vault_accounts`=0 and `vault_sessions`=0 on the active project
+`chhttgriyauqlracclkm` (staging `remwktlkrrrctoqffikz` is INACTIVE), while
+`vault_items`=10 — the vault works via the legacy path, but no
+Firebase→backend exchange has ever succeeded. Android project is
+`televault-2505e` (google-services.json), matching the blueprint value;
+the live Render service tracks `arena/6a310c89-100` whose root
+`render.yaml` lacked `FIREBASE_PROJECT_ID`, so `/auth/session` answers
+501 `AUTH_NOT_CONFIGURED` (verifier null, `app.js:108`) and fresh
+installs can never obtain a session. Sandbox egress to Render is
+blocked (fetch_page GET /ping OK at 15:44Z; POST probe inconclusive),
+so the Render env value itself is UNVERIFIED from here — confirm in the
+dashboard. Deployed backend `0ca7234` already contains `7e4413f` +
+`ac98918` and transitional dual-accept: setting
+`FIREBASE_PROJECT_ID=televault-2505e` + redeploy makes exchange work
+even before PR #14 merges.
+
+Fixes in `b76936a` (client): `vaultBearer()` extracted to pure
+`selectVaultBearer()` — verified Firebase user with no stored session
+sends EMPTY header (authenticator exchanges/refreshes, retries once),
+never the legacy secret; stored session presented even if just expired;
+legacy secret only with no verified identity. Probe already renews on
+demand at HEAD and HEAD titles 401 "Sign-in rejected". Transitional
+401 wording neutralised ("rejected your sign-in or secret"). Regression
+tests: `VaultBearerSelectionTest` (fresh-install/no-session, expired
+session, blank token, legacy-only), restore-without-session exchange
+test, server test pinning exact 401 surface + valid-session acceptance.
+`AUTH_REQUIRED` unchanged (false); no secrets embedded; keys untouched.
+
+CI `b76936a`: backend `51969477429`+`51969481901` success; Android/APK
+`51969477455`+`51969481898` success. PR #14 still OPEN/unmerged —
+Render redeploy required only for PR #14 server code; the
+`FIREBASE_PROJECT_ID` env var must be present regardless (dashboard or
+blueprint sync after merge). Device verification PENDING: reinstall
+asset from `b76936a`, sign in with Google/verified email, confirm
+`/health`, upload/download/stream succeed and `vault_accounts` gains a
+row. Not claimed fixed until then.

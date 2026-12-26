@@ -93,6 +93,17 @@ interface BackendSessionClient {
     suspend fun revokeDevice(accessToken: String, deviceId: String): Unit =
         throw BackendAuthException(null, "UNSUPPORTED", "Device revocation is not available")
 
+    /** This account's generated-avatar config, or null when never set. */
+    suspend fun avatarConfig(accessToken: String): com.aegisvault.app.ui.avatar.AvatarConfig? =
+        throw BackendAuthException(null, "UNSUPPORTED", "Avatar sync is not available")
+
+    /** Persist this account's avatar config (best-effort sync). */
+    suspend fun saveAvatarConfig(
+        accessToken: String,
+        config: com.aegisvault.app.ui.avatar.AvatarConfig,
+    ): Unit =
+        throw BackendAuthException(null, "UNSUPPORTED", "Avatar sync is not available")
+
     /** Revoke every session except the caller's. Returns the count. */
     suspend fun revokeOtherDevices(accessToken: String): Int =
         throw BackendAuthException(null, "UNSUPPORTED", "Device revocation is not available")
@@ -142,6 +153,27 @@ class RetrofitBackendSessionClient(
 
     override suspend fun revokeOtherDevices(accessToken: String): Int =
         request { api.revokeOtherDevices("Bearer $accessToken") }.revoked
+
+    override suspend fun avatarConfig(
+        accessToken: String,
+    ): com.aegisvault.app.ui.avatar.AvatarConfig? =
+        com.aegisvault.app.ui.avatar.AvatarConfig.fromWireMap(
+            request { api.avatar("Bearer $accessToken") }.avatar,
+        )
+
+    override suspend fun saveAvatarConfig(
+        accessToken: String,
+        config: com.aegisvault.app.ui.avatar.AvatarConfig,
+    ) {
+        request {
+            api.saveAvatar(
+                "Bearer $accessToken",
+                com.aegisvault.app.data.remote.dto.AvatarRequest(
+                    com.aegisvault.app.ui.avatar.AvatarConfig.toWireMap(config),
+                ),
+            )
+        }
+    }
 
     private suspend fun <T> request(
         block: suspend () -> retrofit2.Response<T>,

@@ -193,6 +193,26 @@ class AuthViewModelBackendTest {
     }
 
     @Test
+    fun freshInstallRestoreWithoutStoredSessionExchangesIdToken() {
+        // Reinstall: a verified Firebase identity is present again but the
+        // wiped local store holds NO backend session. Restore must
+        // exchange the Firebase ID token for a fresh backend session —
+        // never fall back to any legacy credential. (The vault-bearer
+        // half of this regression — empty header, authenticator retry —
+        // is pinned in VaultBearerSelectionTest.)
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend()
+        val vm = viewModel(verifiedProvider(), backend, sessions)
+
+        awaitCondition { vm.state.value.authenticated }
+        assertEquals(1, backend.exchangeCalls.get())
+        assertEquals(0, backend.refreshCalls.get())
+        assertEquals("backend-access-1", sessions.storedBackendAccessTokenFor("uid-1"))
+        assertEquals("backend-refresh-1", sessions.current()?.refreshToken)
+    }
+
+    @Test
     fun exchangeFailureStillLiftsGateWhileBackendUnconfigured() {
         // AUTH_NOT_CONFIGURED (bridge has no FIREBASE_PROJECT_ID yet) or a
         // sleeping Render instance must not lock the owner out: Firebase

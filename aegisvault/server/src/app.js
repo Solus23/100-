@@ -12,6 +12,7 @@ import { createItemsRouter } from './routes/items.js';
 import { createUploadRouter } from './routes/upload.js';
 import { createResumableUploadRouter } from './routes/resumableUpload.js';
 import { createStreamRouter } from './routes/stream.js';
+import { createMediaRouter, createMediaStore } from './routes/mediaVariants.js';
 import { createBackupRouter } from './routes/backup.js';
 import { createKeyBackupRouter } from './routes/keyBackup.js';
 import { createKeyBackupStore } from './store/KeyBackupStore.js';
@@ -136,6 +137,14 @@ export function createApp({ config, store: storeDep, gateway: gatewayDep, tempSt
 
   app.get('/health', auth, health);
   app.use('/items', auth, limiter, createItemsRouter({ store, gateway }));
+
+  // Adaptive-streaming metadata + processing jobs. Same vault auth; the
+  // media store shares the vault store's pool when PostgreSQL backs the
+  // deployment (resolved lazily at first use, like the store itself).
+  const mediaStore = createMediaStore({
+    resolvePool: async () => (typeof store.pool !== 'undefined' ? store.pool : null),
+  });
+  app.use('/media', auth, limiter, createMediaRouter({ config, store, mediaStore }));
   app.use(
     '/upload',
     auth,

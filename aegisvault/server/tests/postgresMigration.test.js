@@ -19,6 +19,8 @@ import assert from 'node:assert/strict';
 import pg from 'pg';
 
 import { PostgresVaultStore } from '../src/store/PostgresVaultStore.js';
+import { createPostgresAccountStore } from '../src/store/AccountStore.js';
+import { createPostgresKeyBackupStore } from '../src/store/KeyBackupStore.js';
 
 const PG_URL = process.env.TEST_POSTGRES_URL || process.env.DATABASE_URL || '';
 const SKIP = !PG_URL;
@@ -136,6 +138,65 @@ test('upgrade: pre-owner_id table migrates without losing its rows', { skip: SKI
     assert.equal(again.length, 1);
   } finally {
     await resetSchema(pool).catch(() => {});
+    await pool.end();
+  }
+});
+
+test('row-level security: enabled on all vault tables, backend access preserved', { skip: SKIP }, async () => {
+  const pool = new pg.Pool({ connectionString: PG_URL });
+  const ALL = ['vault_items', 'vault_tombstones', 'vault_accounts', 'vault_sessions', 'vault_key_backup'];
+  const dropAll = () => pool.query(`DROP TABLE IF EXISTS ${ALL.join(', ')} CASCADE`);
+  const rlsFlags = async () => {
+    const { rows } = await pool.query(
+      `SELECT relname, relrowsecurity FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relname = ANY($1) ORDER BY relname`,
+      [ALL],
+    );
+    return rows;
+  };
+  try {
+    await dropAll();
+
+    const vaultStore = new PostgresVaultStore(pool);
+    await vaultStore.migrate();
+    const accounts = createPostgresAccountStore(pool);
+    await accounts.upsertAccountByFirebaseUid({
+      firebaseUid: 'uid-rls',
+      email: 'rls@example.com',
+      emailVerified: true,
+      providers: ['google.com'],
+    });
+    const keyBackup = createPostgresKeyBackupStore(pool);
+    await keyBackup.put(Buffer.from('cipher-envelope-bytes'), 'abc123', null);
+
+    let rows = await rlsFlags();
+    assert.equal(rows.length, 5, 'all five vault tables exist');
+    for (const row of rows) {
+      assert.equal(row.relrowsecurity, true, `${row.relname} must have RLS enabled`);
+    }
+
+    // The bridge's own role (owner / BYPASSRLS) is unaffected by RLS being
+    // on: account lookup, key-backup read and vault list all still work.
+    assert.ok(await accounts.getAccountByFirebaseUid('uid-rls'));
+    assert.ok(await keyBackup.getCurrent());
+    assert.equal((await vaultStore.list()).length, 0);
+
+    // Idempotent: fresh store instances re-run the same DDL cleanly and
+    // RLS stays enabled (existing-database upgrade path).
+    await new PostgresVaultStore(pool).migrate();
+    await accounts.upsertAccountByFirebaseUid({
+      firebaseUid: 'uid-rls',
+      email: 'rls@example.com',
+      emailVerified: true,
+      providers: ['google.com'],
+    });
+    rows = await rlsFlags();
+    for (const row of rows) {
+      assert.equal(row.relrowsecurity, true, `${row.relname} must keep RLS enabled`);
+    }
+  } finally {
+    await dropAll().catch(() => {});
     await pool.end();
   }
 });
