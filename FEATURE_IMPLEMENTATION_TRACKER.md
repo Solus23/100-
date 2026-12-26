@@ -514,3 +514,40 @@ EncryptedSharedPreferences/Keystore, so no secret/session survives).
   → existing files open. APK-vs-backend skew note: PR #14 (Master) still
   open — deployed backend lacks `/auth/avatar`/media-variant routes
   (best-effort/fail-closed in the app); merging PR #14 deploys them.
+
+## Fresh-install bearer-token + Supabase RLS fix (2026-12-26, `50cf013`/`e853557`)
+
+Bearer audit (APK `49ef246`, PR #14 OPEN, Render branch
+`arena/6a310c89-100` @ `0ca7234`): verified Firebase users could still
+fall back to the legacy shared secret when no backend session was
+stored, any account's leftover session token was presentable, and
+401s surfaced raw server auth text. Root `render.yaml` also lacked
+`FIREBASE_PROJECT_ID` (present only in the subdir blueprint), so
+`/auth/session` could answer 501 `AUTH_NOT_CONFIGURED` — live
+`vault_accounts`/`vault_sessions` are empty, consistent with no
+successful exchange yet. Fixes: uid-scoped session bearer
+(`storedBackendAccessTokenFor`/`validAccessTokenFor`), empty-header
+→ authenticator exchange/refresh + one retry for verified users
+(never legacy substitution), probe renews on demand,
+`authFailureMessage` mapping (missing / expired-or-rejected /
+wrong-secret), root blueprint gains `FIREBASE_PROJECT_ID` +
+`AUTH_REQUIRED=false`. Session fixes `7e4413f`/`ac98918` preserved;
+`AUTH_REQUIRED` unchanged.
+
+Supabase RLS (project `og-host`): enabled RLS on `vault_tombstones`,
+`vault_accounts`, `vault_key_backup`, `vault_items`, `vault_sessions`
+with no policies (Firebase UIDs ≠ Supabase `auth.uid()`); revoked
+anon/authenticated grants (authenticated previously held SELECT on
+all five); postgres/service_role BYPASSRLS keeps backend access.
+Migration `aegisvault/server/migrations/20261226_enable_vault_rls.sql`
+applied live and verified (RLS on ×5, zero anon/authenticated
+grants, backend reads OK); embedded store DDL enables RLS on boot;
+`schema.sql` mirrored. Ownership audit: only media-variant routes
+enforce `owner_id` today — per-endpoint ownership remains gated on
+the owner migration/`AUTH_REQUIRED` flip (unchanged, NOT READY).
+
+CI `e853557`: backend `51968472786`+`51968479418` success (249 pass,
+real-PG RLS test, 0 skipped locally via embedded PostgreSQL too);
+Android/APK `51968472763`+`51968479565` success. Device fresh-install
+authenticated check still PENDING (no device/emulator or owner
+credentials in sandbox) — not claimed verified.
