@@ -188,6 +188,7 @@ fun ProfileScreen(
                         null
                     },
                     defaultAvatar = com.aegisvault.app.ui.avatar.AvatarStore.resolve(container, state.user?.uid),
+                    universeAvatar = com.aegisvault.app.ui.avatar.AvatarStore.resolveUniverse(container),
                     customAvatar = if (container.settings.avatarCustom) {
                         com.aegisvault.app.ui.avatar.AvatarStore.loadCustomBitmap(androidx.compose.ui.platform.LocalContext.current)
                     } else {
@@ -476,6 +477,7 @@ private fun ProfileAvatar(
     size: androidx.compose.ui.unit.Dp,
     generated: com.aegisvault.app.ui.avatar.AvatarConfig? = null,
     defaultGenerated: com.aegisvault.app.ui.avatar.AvatarConfig? = null,
+    universe: com.aegisvault.app.ui.avatar.AvatarUniverseConfig? = null,
     custom: androidx.compose.ui.graphics.ImageBitmap? = null,
     onClick: (() -> Unit)? = null,
 ) {
@@ -506,6 +508,11 @@ private fun ProfileAvatar(
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
+            )
+            universe != null -> com.aegisvault.app.ui.avatar.UniverseAvatar(
+                config = universe,
+                customBitmap = null,
+                modifier = Modifier.fillMaxSize(),
             )
             generated != null -> com.aegisvault.app.ui.avatar.VaultAvatar(
                 config = generated,
@@ -606,6 +613,7 @@ private fun AccountHeaderCard(
     palette: NeumPalette,
     generatedAvatar: com.aegisvault.app.ui.avatar.AvatarConfig? = null,
     defaultAvatar: com.aegisvault.app.ui.avatar.AvatarConfig? = null,
+    universeAvatar: com.aegisvault.app.ui.avatar.AvatarUniverseConfig? = null,
     customAvatar: androidx.compose.ui.graphics.ImageBitmap? = null,
     onEditName: () -> Unit,
     onChangePassword: () -> Unit,
@@ -625,6 +633,7 @@ private fun AccountHeaderCard(
                 size = 72.dp,
                 generated = generatedAvatar,
                 defaultGenerated = defaultAvatar,
+                universe = universeAvatar,
                 custom = customAvatar,
                 onClick = onOpenAvatarStudio,
             )

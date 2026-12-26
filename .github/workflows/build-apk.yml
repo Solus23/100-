@@ -5,6 +5,7 @@ on:
     branches: ["**"]
     paths:
       - "aegisvault/android/**"
+      - "tools/security/**"
       - ".github/workflows/build-apk.yml"
   pull_request:
     paths:
@@ -52,6 +53,11 @@ jobs:
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
+
+      # Avatar Universe catalog must match the bundled asset files exactly.
+      - name: Verify avatar catalog matches bundled assets
+        working-directory: ${{ github.workspace }}
+        run: python3 tools/avatar/gen_catalog.py --check
 
       - name: Run unit tests
         id: tests
@@ -142,6 +148,17 @@ jobs:
         run: |
           set -o pipefail
           ./gradlew --no-daemon assembleDebug 2>&1 | tee "$HOME/gradle-assemble.log"
+
+      # Mandatory secret gate: the APK must never bundle privileged
+      # server credentials (see tools/security/secret_scan.py). Reports
+      # locations/categories only, never values. Fails the build on hits.
+      - name: Secret scan (source + compiled APK)
+        if: success()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -eu
+          python3 tools/security/secret_scan.py source .
+          python3 tools/security/secret_scan.py apk aegisvault/android/app/build/outputs/apk/debug/app-debug.apk
 
       # Prove WHICH auth provider got compiled in. The google-services plugin
       # only applies when google-services.json exists (app/build.gradle.kts),

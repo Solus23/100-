@@ -31,6 +31,19 @@ data class AvatarRequest(
     @SerializedName("config") val config: Map<String, Int>,
 )
 
+/**
+ * Avatar Universe (v2) raw-object forms. The bridge stores the avatar
+ * object opaquely, so v2 (string IDs) and v1 (int indices) share the
+ * endpoint; JsonObject keeps Gson from choking on either shape.
+ */
+data class AvatarUniverseResponse(
+    @SerializedName("avatar") val avatar: com.google.gson.JsonObject? = null,
+)
+
+data class AvatarUniverseRequest(
+    @SerializedName("config") val config: com.google.gson.JsonObject,
+)
+
 data class MeResponse(
     @SerializedName("account") val account: AuthAccountDto? = null,
 )

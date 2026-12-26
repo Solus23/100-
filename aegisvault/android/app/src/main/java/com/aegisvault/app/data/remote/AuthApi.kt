@@ -9,6 +9,8 @@ import com.aegisvault.app.data.remote.dto.RevokeDeviceResponse
 import com.aegisvault.app.data.remote.dto.RevokeOthersResponse
 import com.aegisvault.app.data.remote.dto.AvatarRequest
 import com.aegisvault.app.data.remote.dto.AvatarResponse
+import com.aegisvault.app.data.remote.dto.AvatarUniverseRequest
+import com.aegisvault.app.data.remote.dto.AvatarUniverseResponse
 import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.Body
@@ -67,6 +69,19 @@ interface AuthApi {
         @Header("Authorization") bearer: String,
         @Body body: AvatarRequest,
     ): Response<AvatarResponse>
+
+    /** Raw avatar object (either schema; see AvatarUniverseConfig). */
+    @GET("auth/avatar")
+    suspend fun avatarUniverse(
+        @Header("Authorization") bearer: String,
+    ): Response<AvatarUniverseResponse>
+
+    /** Persist an Avatar Universe (v2) configuration object. */
+    @PUT("auth/avatar")
+    suspend fun saveAvatarUniverse(
+        @Header("Authorization") bearer: String,
+        @Body body: AvatarUniverseRequest,
+    ): Response<AvatarUniverseResponse>
 
     /** Revoke every session except the requesting one. */
     @POST("auth/devices/revoke-others")

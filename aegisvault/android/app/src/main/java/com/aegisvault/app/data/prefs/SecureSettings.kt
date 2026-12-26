@@ -74,6 +74,16 @@ class SecureSettings(context: Context) {
         val avatarConfigJson: String = "",
         /** Favourite avatar configs, newline-joined compact JSON objects. */
         val avatarFavorites: String = "",
+        /**
+         * Avatar Universe config (schema v2, stable IDs — see
+         * AvatarUniverseConfig). Blank = never customised in the Universe
+         * studio; the classic generated avatar still applies then.
+         */
+        val avatarUniverseConfigJson: String = "",
+        /** Favourite Universe configs, newline-joined compact JSON. */
+        val avatarUniverseFavorites: String = "",
+        /** Recently used Universe configs (most recent first), newline-joined. */
+        val avatarUniverseRecent: String = "",
         /** A custom uploaded profile image replaces the generated avatar. */
         val avatarCustom: Boolean = false,
         /** Transfers hold until the device is charging. Off by default. */
@@ -174,6 +184,9 @@ class SecureSettings(context: Context) {
         showPlaybackInfo = prefs.getBoolean(KEY_SHOW_PLAYBACK_INFO, false),
         avatarConfigJson = prefs.getString(KEY_AVATAR_CONFIG, "") ?: "",
         avatarFavorites = prefs.getString(KEY_AVATAR_FAVORITES, "") ?: "",
+        avatarUniverseConfigJson = prefs.getString(KEY_AVATAR_UNIVERSE_CONFIG, "") ?: "",
+        avatarUniverseFavorites = prefs.getString(KEY_AVATAR_UNIVERSE_FAVORITES, "") ?: "",
+        avatarUniverseRecent = prefs.getString(KEY_AVATAR_UNIVERSE_RECENT, "") ?: "",
         avatarCustom = prefs.getBoolean(KEY_AVATAR_CUSTOM, false),
         chargingOnlyTransfers = prefs.getBoolean(KEY_CHARGING_ONLY_TRANSFERS, false),
         transferRateLimitBytesPerSecond = prefs.getLong(KEY_TRANSFER_RATE_LIMIT, 0),
@@ -223,6 +236,9 @@ class SecureSettings(context: Context) {
     val showPlaybackInfo: Boolean get() = _state.value.showPlaybackInfo
     val avatarConfigJson: String get() = _state.value.avatarConfigJson
     val avatarFavorites: String get() = _state.value.avatarFavorites
+    val avatarUniverseConfigJson: String get() = _state.value.avatarUniverseConfigJson
+    val avatarUniverseFavorites: String get() = _state.value.avatarUniverseFavorites
+    val avatarUniverseRecent: String get() = _state.value.avatarUniverseRecent
     val avatarCustom: Boolean get() = _state.value.avatarCustom
     val chargingOnlyTransfers: Boolean get() = _state.value.chargingOnlyTransfers
     val transferRateLimitBytesPerSecond: Long get() = _state.value.transferRateLimitBytesPerSecond
@@ -445,6 +461,23 @@ class SecureSettings(context: Context) {
         val joined = favorites.joinToString("\n")
         prefs.edit().putString(KEY_AVATAR_FAVORITES, joined).apply()
         _state.value = _state.value.copy(avatarFavorites = joined)
+    }
+
+    fun setAvatarUniverseConfigJson(json: String) {
+        prefs.edit().putString(KEY_AVATAR_UNIVERSE_CONFIG, json).apply()
+        _state.value = _state.value.copy(avatarUniverseConfigJson = json)
+    }
+
+    fun setAvatarUniverseFavorites(favorites: List<String>) {
+        val joined = favorites.joinToString("\n")
+        prefs.edit().putString(KEY_AVATAR_UNIVERSE_FAVORITES, joined).apply()
+        _state.value = _state.value.copy(avatarUniverseFavorites = joined)
+    }
+
+    fun setAvatarUniverseRecent(recent: List<String>) {
+        val joined = recent.joinToString("\n")
+        prefs.edit().putString(KEY_AVATAR_UNIVERSE_RECENT, joined).apply()
+        _state.value = _state.value.copy(avatarUniverseRecent = joined)
     }
 
     fun setAvatarCustom(enabled: Boolean) {
@@ -717,6 +750,9 @@ class SecureSettings(context: Context) {
         private const val KEY_SHOW_PLAYBACK_INFO = "show_playback_info_v1"
         private const val KEY_AVATAR_CONFIG = "avatar_config_json_v1"
         private const val KEY_AVATAR_FAVORITES = "avatar_favorites_v1"
+        private const val KEY_AVATAR_UNIVERSE_CONFIG = "avatar_universe_config_v2"
+        private const val KEY_AVATAR_UNIVERSE_FAVORITES = "avatar_universe_favorites_v2"
+        private const val KEY_AVATAR_UNIVERSE_RECENT = "avatar_universe_recent_v2"
         private const val KEY_AVATAR_CUSTOM = "avatar_custom_v1"
 
         /** Video quality ladders accepted from the UI (stored verbatim). */
