@@ -415,4 +415,67 @@ class AuthViewModelBackendTest {
         assertEquals("backend-access-2", token)
         assertEquals(1, backend.refreshCalls.get())
     }
+
+    @Test
+    fun exchangeNotConfiguredSurfacesDistinctlyAndNeverClearsSession() {
+        // Regression for the fresh-install "Your sign-in couldn't be
+        // refreshed" loop: a bridge with no Firebase project configured
+        // answers 501 AUTH_NOT_CONFIGURED. That is neither a transient
+        // network failure nor an expired session — the probe must be able
+        // to say so, restore must not retry-loop or clear anything, and
+        // the user must not be signed out.
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend(
+            exchangeError = BackendAuthException(
+                501, "AUTH_NOT_CONFIGURED", "Firebase auth is not configured on this bridge",
+            ),
+        )
+        val vm = viewModel(verifiedProvider(), backend, sessions)
+
+        awaitCondition { vm.state.value.authenticated }
+        assertTrue(vm.state.value.notice?.contains("isn't set up") == true)
+        // No retry loop against a deterministic setup gap.
+        assertEquals(1, backend.exchangeCalls.get())
+        assertEquals(AuthViewModel.Screen.WELCOME, vm.state.value.screen)
+
+        val result = runBlocking { vm.freshTokenResult() }
+        assertEquals(AuthViewModel.FreshTokenResult.NotConfigured, result)
+        assertNull(runBlocking { vm.freshAccessToken() })
+    }
+
+    @Test
+    fun exchangeRejectedSurfacesAsRejectedNotUnavailable() {
+        // A definitive 401 from the exchange (verifier rejected the ID
+        // token) must surface as Rejected, distinct from both a sleeping
+        // bridge (Unavailable) and a setup gap (NotConfigured).
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend(
+            exchangeError = BackendAuthException(401, null, "Invalid or expired sign-in token"),
+        )
+        val vm = viewModel(verifiedProvider(), backend, sessions)
+
+        // Restore goes DEAD on a definitive rejection (existing policy);
+        // the token result still distinguishes Rejected for the probe.
+        awaitCondition { vm.state.value.screen == AuthViewModel.Screen.LOGIN }
+        val result = runBlocking { vm.freshTokenResult() }
+        assertEquals(AuthViewModel.FreshTokenResult.Rejected, result)
+    }
+
+    @Test
+    fun exchangeUnavailableSurfacesAsUnavailable() {
+        // Bridge asleep / 5xx: Unavailable — session state untouched,
+        // restore lifts the gate (TRANSIENT policy), probe retries later.
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend(
+            exchangeError = BackendAuthException(503, null, "Server unavailable"),
+        )
+        val vm = viewModel(verifiedProvider(), backend, sessions)
+
+        awaitCondition { vm.state.value.authenticated }
+        val result = runBlocking { vm.freshTokenResult() }
+        assertEquals(AuthViewModel.FreshTokenResult.Unavailable, result)
+    }
 }

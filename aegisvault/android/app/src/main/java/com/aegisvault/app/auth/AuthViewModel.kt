@@ -53,9 +53,18 @@ class AuthViewModel(
         data class Fresh(val session: BackendSession) : RenewalOutcome
         data class Transient(val error: BackendAuthException) : RenewalOutcome
         data class Invalid(val error: BackendAuthException?) : RenewalOutcome
+
+        /**
+         * The bridge answered 501 AUTH_NOT_CONFIGURED: it has no Firebase
+         * project configured, so NO exchange can ever succeed until the
+         * server owner finishes setup. Distinct from Transient (retrying
+         * immediately is pointless) and from Invalid (the user's identity
+         * was never even evaluated — this is never an "expired session").
+         */
+        data class NotConfigured(val error: BackendAuthException) : RenewalOutcome
     }
 
-    private enum class RestoreBackendOutcome { READY, TRANSIENT, DEAD }
+    private enum class RestoreBackendOutcome { READY, TRANSIENT, DEAD, NOT_CONFIGURED }
 
     // Single-flight renewal: concurrent token requests (UI calls, workers,
     // the OkHttp authenticator) share one refresh rotation instead of
@@ -115,6 +124,20 @@ class AuthViewModel(
     fun currentAccessToken(): String? = sessions.validAccessToken()
 
     /**
+     * Typed result of obtaining a fresh backend access token. The probe
+     * uses this to tell the user *which* failure happened instead of one
+     * vague "couldn't be refreshed" for every cause (notably: a bridge
+     * with no Firebase project configured can never exchange — retrying
+     * or re-signing-in loops forever until the server is set up).
+     */
+    sealed interface FreshTokenResult {
+        data class Token(val accessToken: String) : FreshTokenResult
+        data object NotConfigured : FreshTokenResult
+        data object Rejected : FreshTokenResult
+        data object Unavailable : FreshTokenResult
+    }
+
+    /**
      * A backend access token that is fresh beyond [ACCESS_SKEW_MS], renewing
      * single-flight (refresh rotation, else a fresh exchange) when it is
      * not. This is the entry point the request path uses, so an access
@@ -124,13 +147,22 @@ class AuthViewModel(
      * null here — sign-out routing happens only during restore, where the
      * user is present to act on it.
      */
-    suspend fun freshAccessToken(): String? {
+    suspend fun freshAccessToken(): String? =
+        (freshTokenResult() as? FreshTokenResult.Token)?.accessToken
+
+    /** Typed variant of [freshAccessToken] for diagnostic surfaces (connection probe). */
+    suspend fun freshTokenResult(): FreshTokenResult {
+        fun storedOrUnavailable(): FreshTokenResult =
+            sessions.validAccessToken()?.let { FreshTokenResult.Token(it) }
+                ?: FreshTokenResult.Unavailable
         if (provider.kind != ProviderKind.FIREBASE || backend == null) {
-            return sessions.validAccessToken()
+            return storedOrUnavailable()
         }
-        val user = _state.value.user ?: provider.currentUser() ?: return sessions.validAccessToken()
-        if (!user.emailVerified) return sessions.validAccessToken()
-        sessions.freshAccessTokenValue(user.uid, ACCESS_SKEW_MS)?.let { return it }
+        val user = _state.value.user ?: provider.currentUser() ?: return storedOrUnavailable()
+        if (!user.emailVerified) return storedOrUnavailable()
+        sessions.freshAccessTokenValue(user.uid, ACCESS_SKEW_MS)?.let {
+            return FreshTokenResult.Token(it)
+        }
         val outcome = try {
             renewSingleFlight(user)
         } catch (e: CancellationException) {
@@ -138,10 +170,15 @@ class AuthViewModel(
         } catch (e: Exception) {
             null
         }
-        return if (outcome is RenewalOutcome.Fresh) {
-            outcome.session.accessToken
-        } else {
-            sessions.validAccessToken()
+        return when (outcome) {
+            is RenewalOutcome.Fresh -> FreshTokenResult.Token(outcome.session.accessToken)
+            // A still-valid stored token (inside the skew window) beats any
+            // renewal failure kind — same fallback freshAccessToken had.
+            is RenewalOutcome.NotConfigured -> sessions.validAccessToken()
+                ?.let { FreshTokenResult.Token(it) } ?: FreshTokenResult.NotConfigured
+            is RenewalOutcome.Invalid -> sessions.validAccessToken()
+                ?.let { FreshTokenResult.Token(it) } ?: FreshTokenResult.Rejected
+            else -> storedOrUnavailable()
         }
     }
 
@@ -186,7 +223,15 @@ class AuthViewModel(
         } catch (e: CancellationException) {
             throw e
         } catch (e: BackendAuthException) {
-            if (e.isTransient) RenewalOutcome.Transient(e) else RenewalOutcome.Invalid(e)
+            // 501 also matches isTransient (>= 500) — check it first so a
+            // server-side setup gap is never misreported as a flaky network.
+            if (e.isNotConfigured) {
+                RenewalOutcome.NotConfigured(e)
+            } else if (e.isTransient) {
+                RenewalOutcome.Transient(e)
+            } else {
+                RenewalOutcome.Invalid(e)
+            }
         } catch (e: Exception) {
             RenewalOutcome.Transient(
                 BackendAuthException(null, null, "Backend unreachable", e),
@@ -270,6 +315,21 @@ class AuthViewModel(
                             )
                         }
                     }
+                    RestoreBackendOutcome.NOT_CONFIGURED -> {
+                        // The bridge has no Firebase project configured, so
+                        // no exchange can succeed yet. The user's Firebase
+                        // identity is verified and nothing is cleared: the
+                        // gate lifts (vault calls will surface the precise
+                        // setup message via the probe) and the next launch
+                        // after the server is configured exchanges normally.
+                        _state.update {
+                            it.copy(
+                                user = user, authenticated = true,
+                                notice = "Signed in, but this server isn't set up for sign-in yet. " +
+                                    "Once the server setup is finished, sign in again to finish connecting.",
+                            )
+                        }
+                    }
                     RestoreBackendOutcome.DEAD -> {
                         // The server definitively rejected the refresh
                         // token AND a fresh exchange: the session really
@@ -311,6 +371,8 @@ class AuthViewModel(
             when (renewSingleFlight(user)) {
                 is RenewalOutcome.Fresh -> return RestoreBackendOutcome.READY
                 is RenewalOutcome.Invalid -> return RestoreBackendOutcome.DEAD
+                // Retrying a setup gap is pointless — surface it immediately.
+                is RenewalOutcome.NotConfigured -> return RestoreBackendOutcome.NOT_CONFIGURED
                 is RenewalOutcome.Transient ->
                     if (attempt < RESTORE_RENEW_ATTEMPTS - 1) {
                         delay(renewalRetryDelayMs(attempt))
@@ -518,6 +580,20 @@ class AuthViewModel(
                 // and while the bridge runs with AUTH_REQUIRED=false vault
                 // calls still authorize with the legacy secret. The next
                 // app launch retries establishment via restoreSession().
+                // A not-configured bridge gets a precise notice instead of
+                // failing silently into the probe's generic retry loop.
+                if (failure?.isNotConfigured == true) {
+                    _state.update {
+                        it.copy(
+                            busy = false, password = "", user = user, showSuccess = true,
+                            notice = "Signed in. This server isn't set up for sign-in yet — " +
+                                "finish the server setup, then sign in again to finish connecting.",
+                        )
+                    }
+                    delay(SUCCESS_DELAY_MS)
+                    _state.update { it.copy(showSuccess = false, authenticated = true) }
+                    return@launch
+                }
             } else {
                 provider.accessToken()?.let { token -> sessions.issue(user.uid, token) }
             }
