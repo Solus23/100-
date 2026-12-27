@@ -738,8 +738,26 @@ class AppContainer(context: Context) {
         // verified identity the legacy secret remains the credential.
         val verifiedUid = verifiedFirebaseUid()
         var token = sessionTokenForVerifiedUser()
+        var tokenFailure: String? = null
         if (token == null && verifiedUid != null) {
-            token = authViewModel.freshAccessToken()
+            // Typed outcome: a bridge with no Firebase project configured
+            // (501) can never exchange, and a rejected identity (401) is a
+            // different problem from a sleeping bridge — say which one
+            // instead of looping on "sign in again".
+            when (val result = authViewModel.freshTokenResult()) {
+                is com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.Token ->
+                    token = result.accessToken
+                com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.NotConfigured ->
+                    tokenFailure = "Server sign-in isn't configured yet. " +
+                        "Finish the server setup, then tap Retry."
+                com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.Rejected ->
+                    tokenFailure = "Your sign-in was rejected by the server. " +
+                        "Sign in again, then tap Retry."
+                com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.Unavailable -> Unit
+            }
+        }
+        if (tokenFailure != null) {
+            return@withContext ConnectionStatus.Broken(tokenFailure)
         }
         if (token == null && verifiedUid == null) {
             token = probeToken(
