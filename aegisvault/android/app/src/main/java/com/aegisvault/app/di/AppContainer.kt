@@ -762,6 +762,15 @@ class AppContainer(context: Context) {
                 com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.Rejected ->
                     tokenFailure = "Your sign-in was rejected by the server. " +
                         "Sign in again, then tap Retry."
+                com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.RateLimited ->
+                    // The user is already signed in; re-signing-in only
+                    // burns more of the same rate-limit window. The
+                    // renewal gate spaces attempts — say so plainly.
+                    tokenFailure = "Too many sign-in attempts just now. " +
+                        "Wait a minute, then tap Retry — no need to sign in again."
+                com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.AuthUnavailable ->
+                    tokenFailure = "The server can't verify sign-ins right now. " +
+                        "Your sign-in is saved — tap Retry in a few minutes."
                 com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.Unavailable -> Unit
             }
         }
@@ -777,7 +786,12 @@ class AppContainer(context: Context) {
         if (token.isNullOrBlank()) {
             return@withContext ConnectionStatus.Broken(
                 if (verifiedUid != null) {
-                    "Your sign-in couldn't be refreshed. Sign in again, then tap Retry."
+                    // Reachable only for a plain transient failure now
+                    // (rate-limit / certs / DB / config / rejection have
+                    // their own messages above). The user IS signed in —
+                    // re-signing-in cannot fix a network failure.
+                    "Can't reach the server to refresh your sign-in. " +
+                        "Check your connection, then tap Retry — your sign-in is saved."
                 } else {
                     "No sign-in or secret on this phone yet. Sign in, or add the server secret in Settings."
                 },

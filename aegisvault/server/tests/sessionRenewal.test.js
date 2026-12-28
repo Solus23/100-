@@ -210,3 +210,28 @@ test('store rotation is compare-and-swap on the presented refresh hash', async (
   assert.equal(rotated.refreshRotatedAt, pair.rotatedAt);
   assert.deepEqual(rotated.prevRefreshHashes, [{ hash: session.refreshHash, retiredAtMs: h.now() }]);
 });
+
+test('exchange maps account-store lookup failures to 503 DB_UNAVAILABLE, not a generic 500', async () => {
+  // A pool/DB failure while looking the account up must classify as the
+  // retryable database-unavailable outcome on the client — a generic 500
+  // reads as an undifferentiated transient failure and sends the user
+  // down the wrong recovery path.
+  const inner = createMemoryAccountStore();
+  const failing = new Proxy(inner, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop === 'getAccountByFirebaseUid') {
+        return async () => {
+          throw new Error('connection terminated unexpectedly');
+        };
+      }
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const service = createSessionService({ verifier: fakeVerifier(), store: failing });
+  await assert.rejects(service.exchangeIdToken('firebase-token'), (error) => {
+    assert.equal(error.status, 503);
+    assert.equal(error.details?.code, 'DB_UNAVAILABLE');
+    return true;
+  });
+});

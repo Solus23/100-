@@ -113,6 +113,7 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
         // retryable), never a user rejection: the same valid token must
         // succeed on retry once Google's certs are reachable again.
         if (error.code === 'CERTS_UNAVAILABLE') {
+          log.warn('signing certs unavailable during exchange', { code: error.code });
           throw new HttpError(503, 'Sign-in verification is temporarily unavailable', {
             code: 'AUTH_CERTS_UNAVAILABLE',
           });
@@ -146,6 +147,7 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
     // consumed (CAS) only after both checks pass and before the account
     // row is created, so one code can never mint two accounts.
     const { account, existingAccount, firstAccount } = await withAdmissionLock(async () => {
+    try {
     const existing = await store.getAccountByFirebaseUid(claims.uid);
     let first = false;
     if (!existing) {
@@ -208,6 +210,11 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
       throw new HttpError(503, 'Account database is unavailable', { code: 'DB_UNAVAILABLE' });
     }
     return { account: created, existingAccount: existing, firstAccount: first };
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      log.error('account store lookup failed during exchange', { message: error?.message });
+      throw new HttpError(503, 'Account database is unavailable', { code: 'DB_UNAVAILABLE' });
+    }
     });
     if (account.status === 'pending-deletion') {
       throw forbidden('This account is being deleted', { code: 'ACCOUNT_PENDING_DELETION' });

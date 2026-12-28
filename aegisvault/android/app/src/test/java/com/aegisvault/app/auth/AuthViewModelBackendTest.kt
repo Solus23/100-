@@ -150,6 +150,7 @@ class AuthViewModelBackendTest {
         provider: FakeFirebaseProvider,
         backend: FakeBackend,
         sessions: AuthSessionStore,
+        nowMs: () -> Long = { System.currentTimeMillis() },
     ) = AuthViewModel(
         provider = provider,
         sessions = sessions,
@@ -157,6 +158,7 @@ class AuthViewModelBackendTest {
         backend = backend,
         deviceLabel = "Test Phone",
         renewalRetryDelayMs = { 0L },
+        nowMs = nowMs,
     )
 
     private fun transient(message: String = "Backend unreachable") =
@@ -574,5 +576,103 @@ class AuthViewModelBackendTest {
         val result = runBlocking { vm.freshTokenResult() }
         assertEquals(AuthViewModel.FreshTokenResult.TokenExpired, result)
         assertEquals(callsAfterRestore + 2, backend.exchangeCalls.get())
+    }
+
+    @Test
+    fun exchangeRateLimitedSurfacesAsRateLimitedAndGatesRetries() {
+        // 429 from the bridge limiter must surface as its own class (the
+        // user is signed in; waiting helps, re-signing-in does not) and
+        // must engage the renewal gate: probes during the cooldown
+        // return the typed outcome WITHOUT touching the network, so the
+        // client cannot sustain the very lockout it is suffering from.
+        var now = 1_000_000L
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend(
+            exchangeError = BackendAuthException(429, "RATE_LIMITED", "Too many requests"),
+        )
+        val vm = viewModel(verifiedProvider(), backend, sessions, nowMs = { now })
+
+        // Restore lands TRANSIENT (gate lifts, session untouched).
+        awaitCondition { vm.state.value.authenticated }
+        val callsAfterRestore = backend.exchangeCalls.get()
+        assertTrue(callsAfterRestore >= 1)
+
+        val first = runBlocking { vm.freshTokenResult() }
+        assertEquals(AuthViewModel.FreshTokenResult.RateLimited, first)
+        val second = runBlocking { vm.freshTokenResult() }
+        assertEquals(AuthViewModel.FreshTokenResult.RateLimited, second)
+        assertEquals(
+            "gated probes must not reach the network",
+            callsAfterRestore,
+            backend.exchangeCalls.get(),
+        )
+
+        // After the cooldown the next probe really retries.
+        now += AuthViewModel.RENEWAL_GATE_MS + 1
+        val third = runBlocking { vm.freshTokenResult() }
+        assertEquals(AuthViewModel.FreshTokenResult.RateLimited, third)
+        assertEquals(callsAfterRestore + 1, backend.exchangeCalls.get())
+    }
+
+    @Test
+    fun certsUnavailableSurfacesAsAuthUnavailable() {
+        // 503 AUTH_CERTS_UNAVAILABLE (bridge cannot fetch signing certs):
+        // distinct from a generic outage and from Rejected — the fix is
+        // time + retry, not sign-in again.
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend(
+            exchangeError = BackendAuthException(
+                503, "AUTH_CERTS_UNAVAILABLE", "Sign-in verification is temporarily unavailable",
+            ),
+        )
+        val vm = viewModel(verifiedProvider(), backend, sessions)
+
+        awaitCondition { vm.state.value.authenticated }
+        val result = runBlocking { vm.freshTokenResult() }
+        assertEquals(AuthViewModel.FreshTokenResult.AuthUnavailable, result)
+    }
+
+    @Test
+    fun exchangeTimeoutRetriesOnceAndSucceeds() {
+        // Cold-start signature: the first exchange times out with no
+        // response (bridge waking). Renewal must retry once on its own —
+        // by then the bridge is up — instead of surfacing a failure.
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend()
+        backend.exchangeFailures += BackendAuthException(
+            null, null, "Backend unreachable", java.net.SocketTimeoutException("timed out"),
+        )
+        val vm = viewModel(verifiedProvider(), backend, sessions)
+
+        awaitCondition { vm.state.value.authenticated }
+        assertEquals(2, backend.exchangeCalls.get())
+        val result = runBlocking { vm.freshTokenResult() }
+        assertEquals(AuthViewModel.FreshTokenResult.Token("backend-access-1"), result)
+    }
+
+    @Test
+    fun explicitSignInBypassesRenewalGate() {
+        // The gate spaces AUTOMATIC renewals; an explicit sign-in is the
+        // user's escape hatch and must reach the bridge immediately
+        // (and clear the gate on success).
+        var now = 1_000_000L
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend()
+        backend.exchangeFailures += BackendAuthException(429, "RATE_LIMITED", "Too many requests")
+        val vm = viewModel(verifiedProvider(), backend, sessions, nowMs = { now })
+
+        // Restore burns the queued 429 and engages the gate.
+        awaitCondition { vm.state.value.authenticated }
+        assertEquals(1, backend.exchangeCalls.get())
+
+        signIn(vm)
+
+        awaitCondition { sessions.current() != null }
+        assertEquals(2, backend.exchangeCalls.get())
+        assertEquals("backend-access-1", sessions.storedBackendAccessTokenFor("uid-1"))
     }
 }
