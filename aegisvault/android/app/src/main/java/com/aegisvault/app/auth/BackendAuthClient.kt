@@ -61,6 +61,15 @@ class BackendAuthException(
     val isNotConfigured: Boolean get() = httpStatus == 501 || code == "AUTH_NOT_CONFIGURED"
     val isEmailNotVerified: Boolean get() = code == "EMAIL_NOT_VERIFIED"
 
+    /** The exchanged Firebase token was already expired server-side (401). */
+    val isTokenExpired: Boolean get() = code == "TOKEN_EXPIRED"
+
+    /** The bridge's account database is unavailable (503): retryable, never a rejection. */
+    val isDatabaseUnavailable: Boolean get() = code == "DB_UNAVAILABLE"
+
+    /** Sign-in verification itself is temporarily down (503, e.g. certs fetch). */
+    val isAuthUnavailable: Boolean get() = code == "AUTH_CERTS_UNAVAILABLE"
+
     /**
      * True when the failure says nothing about the session's validity:
      * no response at all (offline, timeout, bridge asleep), rate limited,

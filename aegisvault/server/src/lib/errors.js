@@ -17,8 +17,12 @@ export class HttpError extends Error {
 }
 
 export const badRequest = (message, details) => new HttpError(400, message, details);
-export const unauthorized = (message = 'Missing or invalid bearer token') =>
-  new HttpError(401, message);
+// Accepts details like forbidden below: stable client-facing codes (the
+// verifier's TOKEN_* reasons on exchange) must survive to the JSON
+// response so the client can tell an expired token from a genuine
+// rejection instead of showing one generic 401 for every cause.
+export const unauthorized = (message = 'Missing or invalid bearer token', details) =>
+  new HttpError(401, message, details);
 // Accepts details for the same reason as notFound below: stable client-facing
 // codes (e.g. EMAIL_NOT_VERIFIED) must survive to the JSON response.
 export const forbidden = (message = 'Forbidden', details) => new HttpError(403, message, details);

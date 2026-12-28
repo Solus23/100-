@@ -88,6 +88,63 @@ test('exchange rejects bad tokens and accepts verified ones', async () => {
   }
 });
 
+test('verifier rejection codes reach the client; cert failures are retryable 503s', async () => {
+  // The client must distinguish an expired token (sign in again) from a
+  // genuine rejection, and a certs outage (server problem, retry) from
+  // both. The verifier's stable codes are propagated verbatim.
+  const { app } = buildApp({}, {
+    accountStore: createMemoryAccountStore(),
+    idTokenVerifier: {
+      async verifyIdToken(token) {
+        if (token === 'token-expired') throw new IdTokenError('TOKEN_EXPIRED', 'expired');
+        if (token === 'token-wrong-audience') {
+          throw new IdTokenError('TOKEN_AUDIENCE_INVALID', 'wrong project');
+        }
+        throw new IdTokenError('CERTS_UNAVAILABLE', 'certs down');
+      },
+    },
+  });
+  const { baseUrl, close } = await listen(app);
+  try {
+    const expired = await exchange(baseUrl, 'token-expired');
+    assert.equal(expired.status, 401);
+    assert.equal(expired.body.error.code, 'TOKEN_EXPIRED');
+
+    const audience = await exchange(baseUrl, 'token-wrong-audience');
+    assert.equal(audience.status, 401);
+    assert.equal(audience.body.error.code, 'TOKEN_AUDIENCE_INVALID');
+
+    const certs = await exchange(baseUrl, 'token-anything');
+    assert.equal(certs.status, 503);
+    assert.equal(certs.body.error.code, 'AUTH_CERTS_UNAVAILABLE');
+  } finally {
+    await close();
+  }
+});
+
+test('account-store failures during exchange are 503 DB_UNAVAILABLE, not rejections', async () => {
+  // The identity already verified by this point, so a database failure
+  // must never be reported to the client as a rejected sign-in.
+  const brokenStore = {
+    ...createMemoryAccountStore(),
+    async upsertAccountByFirebaseUid() {
+      throw new Error('connection terminated');
+    },
+  };
+  const { app } = buildApp({}, {
+    accountStore: brokenStore,
+    idTokenVerifier: fakeVerifier(),
+  });
+  const { baseUrl, close } = await listen(app);
+  try {
+    const res = await exchange(baseUrl, 'token-ada');
+    assert.equal(res.status, 503);
+    assert.equal(res.body.error.code, 'DB_UNAVAILABLE');
+  } finally {
+    await close();
+  }
+});
+
 test('unconfigured verifier reports 501 instead of trusting the client', async () => {
   const { app } = buildApp({}, {
     accountStore: createMemoryAccountStore(),

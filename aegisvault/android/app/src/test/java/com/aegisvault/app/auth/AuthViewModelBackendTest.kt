@@ -62,8 +62,12 @@ private class FakeFirebaseProvider(
         user?.let { AuthResult.Success(it) }
             ?: AuthResult.Error("Your session has expired. Please sign in again.")
 
-    override suspend fun accessToken(): AccessToken? =
-        if (user == null) null else AccessToken("firebase-id-token", expiresAtMs = 9_999_999_999L)
+    val forceRefreshCalls = AtomicInteger(0)
+
+    override suspend fun accessToken(forceRefresh: Boolean): AccessToken? {
+        if (forceRefresh) forceRefreshCalls.incrementAndGet()
+        return if (user == null) null else AccessToken("firebase-id-token", expiresAtMs = 9_999_999_999L)
+    }
 
     override fun currentUser(): AuthUser? = user
 
@@ -84,11 +88,15 @@ private class FakeBackend(
     /** Errors thrown by successive refresh calls before it starts succeeding. */
     val refreshFailures = ConcurrentLinkedQueue<BackendAuthException>()
 
+    /** Errors thrown by successive exchange calls before [exchangeError]/success. */
+    val exchangeFailures = ConcurrentLinkedQueue<BackendAuthException>()
+
     /** When set, refresh blocks until released (concurrency/sign-out tests). */
     @Volatile var refreshGate: CountDownLatch? = null
 
     override suspend fun exchange(idToken: String, deviceLabel: String?): BackendSession {
         exchangeCalls.incrementAndGet()
+        exchangeFailures.poll()?.let { throw it }
         exchangeError?.let { throw it }
         check(idToken == "firebase-id-token") { "must exchange the Firebase ID token, got: $idToken" }
         return BackendSession(
@@ -477,5 +485,94 @@ class AuthViewModelBackendTest {
         awaitCondition { vm.state.value.authenticated }
         val result = runBlocking { vm.freshTokenResult() }
         assertEquals(AuthViewModel.FreshTokenResult.Unavailable, result)
+    }
+
+    @Test
+    fun exchangeEmailNotVerifiedSurfacesDistinctlyAndRoutesToVerify() {
+        // 403 EMAIL_NOT_VERIFIED: the fix is verifying the email, not
+        // signing in again. Restore must land on the verify screen (not
+        // DEAD/sign-out), the token result must say so distinctly, the
+        // exchange must not be retried pointlessly, and nothing is cleared.
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend(
+            exchangeError = BackendAuthException(
+                403, "EMAIL_NOT_VERIFIED", "Please verify your email before signing in",
+            ),
+        )
+        val vm = viewModel(verifiedProvider(), backend, sessions)
+
+        awaitCondition { vm.state.value.screen == AuthViewModel.Screen.VERIFY_EMAIL }
+        assertEquals(1, backend.exchangeCalls.get())
+        assertTrue(vm.state.value.notice?.contains("verify your email") == true)
+        assertNull(sessions.current())
+
+        val result = runBlocking { vm.freshTokenResult() }
+        assertEquals(AuthViewModel.FreshTokenResult.EmailVerificationRequired, result)
+    }
+
+    @Test
+    fun exchangeDatabaseUnavailableSurfacesDistinctlyAndRetriesRestore() {
+        // 503 DB_UNAVAILABLE: a retryable server problem. Restore retries
+        // with backoff (RESTORE_RENEW_ATTEMPTS), then lifts the gate with
+        // a precise notice — never DEAD, never cleared, never "rejected".
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend(
+            exchangeError = BackendAuthException(
+                503, "DB_UNAVAILABLE", "Account database is unavailable",
+            ),
+        )
+        val vm = viewModel(verifiedProvider(), backend, sessions)
+
+        awaitCondition { vm.state.value.authenticated }
+        assertTrue(vm.state.value.notice?.contains("database is unavailable") == true)
+        assertEquals(3, backend.exchangeCalls.get())
+
+        val result = runBlocking { vm.freshTokenResult() }
+        assertEquals(AuthViewModel.FreshTokenResult.DatabaseUnavailable, result)
+    }
+
+    @Test
+    fun expiredTokenRetriesOnceWithForcedRefreshThenSucceeds() {
+        // 401 TOKEN_EXPIRED on the cached SDK token (device-clock skew):
+        // exactly one retry with a force-refreshed ID token, then the
+        // exchange succeeds and is stored — no user-visible failure.
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend()
+        backend.exchangeFailures.add(
+            BackendAuthException(401, "TOKEN_EXPIRED", "Invalid or expired sign-in token"),
+        )
+        val provider = verifiedProvider()
+        val vm = viewModel(provider, backend, sessions)
+
+        awaitCondition { vm.state.value.authenticated }
+        assertEquals(1, provider.forceRefreshCalls.get())
+        assertEquals(2, backend.exchangeCalls.get())
+        assertEquals("backend-access-1", runBlocking { vm.freshAccessToken() })
+    }
+
+    @Test
+    fun expiredTokenTwiceSurfacesTokenExpired() {
+        // Both the cached and the force-refreshed token come back
+        // TOKEN_EXPIRED: surface TokenExpired distinctly (sign in again)
+        // instead of the generic Rejected, with at most the one forced
+        // retry per renewal — never a retry loop.
+        val kv = BackendMemoryStore()
+        val sessions = AuthSessionStore(kv, clock = { 1_000L })
+        val backend = FakeBackend(
+            exchangeError = BackendAuthException(
+                401, "TOKEN_EXPIRED", "Invalid or expired sign-in token",
+            ),
+        )
+        val vm = viewModel(verifiedProvider(), backend, sessions)
+
+        // Restore treats a persistent TOKEN_EXPIRED as DEAD (definitive).
+        awaitCondition { vm.state.value.screen == AuthViewModel.Screen.LOGIN }
+        val callsAfterRestore = backend.exchangeCalls.get()
+        val result = runBlocking { vm.freshTokenResult() }
+        assertEquals(AuthViewModel.FreshTokenResult.TokenExpired, result)
+        assertEquals(callsAfterRestore + 2, backend.exchangeCalls.get())
     }
 }

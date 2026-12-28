@@ -25,8 +25,11 @@
  */
 import { randomBytes } from 'node:crypto';
 import { hashToken } from '../store/AccountStore.js';
-import { unauthorized, forbidden } from '../lib/errors.js';
+import { unauthorized, forbidden, HttpError } from '../lib/errors.js';
 import { IdTokenError } from './idTokenVerifier.js';
+import { logger } from '../lib/logger.js';
+
+const log = logger.child({ mod: 'session-service' });
 
 function newToken() {
   return randomBytes(32).toString('base64url');
@@ -84,7 +87,19 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
       claims = await verifier.verifyIdToken(idToken);
     } catch (error) {
       if (error instanceof IdTokenError) {
-        throw unauthorized('Invalid or expired sign-in token');
+        // Certificate-fetch failures are a *server* problem (503,
+        // retryable), never a user rejection: the same valid token must
+        // succeed on retry once Google's certs are reachable again.
+        if (error.code === 'CERTS_UNAVAILABLE') {
+          throw new HttpError(503, 'Sign-in verification is temporarily unavailable', {
+            code: 'AUTH_CERTS_UNAVAILABLE',
+          });
+        }
+        // Propagate the verifier's stable code (TOKEN_EXPIRED, audience /
+        // issuer / signature / kid ...) so the client can tell an expired
+        // token from a genuine rejection instead of one generic 401 for
+        // every cause. The codes are fixed enum strings — safe to expose.
+        throw unauthorized('Invalid or expired sign-in token', { code: error.code });
       }
       throw error;
     }
@@ -101,25 +116,39 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
         code: 'EMAIL_NOT_VERIFIED',
       });
     }
-    const account = await store.upsertAccountByFirebaseUid({
-      firebaseUid: claims.uid,
-      email: claims.email,
-      emailVerified: claims.emailVerified,
-      providers: claims.providers,
-    });
+    // The identity is verified at this point, so a store failure is a
+    // database problem (503 DB_UNAVAILABLE, retryable), never a sign-in
+    // rejection: the client's identity was fine.
+    let account;
+    try {
+      account = await store.upsertAccountByFirebaseUid({
+        firebaseUid: claims.uid,
+        email: claims.email,
+        emailVerified: claims.emailVerified,
+        providers: claims.providers,
+      });
+    } catch (error) {
+      log.error('account upsert failed during exchange', { message: error?.message });
+      throw new HttpError(503, 'Account database is unavailable', { code: 'DB_UNAVAILABLE' });
+    }
     if (account.status !== 'active') {
-      throw forbidden('This account is disabled');
+      throw forbidden('This account is disabled', { code: 'ACCOUNT_DISABLED' });
     }
     const nowMs = now();
     const pair = tokenPair(nowMs + accessMs, nowMs + refreshMs);
-    await store.createSession({
-      accountId: account.id,
-      accessHash: pair.accessHash,
-      refreshHash: pair.refreshHash,
-      deviceLabel: typeof deviceLabel === 'string' && deviceLabel ? deviceLabel.slice(0, 120) : null,
-      accessExpiresAt: pair.accessExpiresAt,
-      refreshExpiresAt: pair.refreshExpiresAt,
-    });
+    try {
+      await store.createSession({
+        accountId: account.id,
+        accessHash: pair.accessHash,
+        refreshHash: pair.refreshHash,
+        deviceLabel: typeof deviceLabel === 'string' && deviceLabel ? deviceLabel.slice(0, 120) : null,
+        accessExpiresAt: pair.accessExpiresAt,
+        refreshExpiresAt: pair.refreshExpiresAt,
+      });
+    } catch (error) {
+      log.error('session creation failed during exchange', { message: error?.message });
+      throw new HttpError(503, 'Account database is unavailable', { code: 'DB_UNAVAILABLE' });
+    }
     return {
       account: publicAccount(account),
       accessToken: pair.accessToken,

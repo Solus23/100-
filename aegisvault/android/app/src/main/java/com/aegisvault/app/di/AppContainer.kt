@@ -750,6 +750,15 @@ class AppContainer(context: Context) {
                 com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.NotConfigured ->
                     tokenFailure = "Server sign-in isn't configured yet. " +
                         "Finish the server setup, then tap Retry."
+                com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.EmailVerificationRequired ->
+                    tokenFailure = "Please verify your email, then sign in again. " +
+                        "Tap Retry once the verification link has been opened."
+                com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.DatabaseUnavailable ->
+                    tokenFailure = "The server's database is unavailable right now. " +
+                        "Your sign-in is saved — tap Retry in a few minutes."
+                com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.TokenExpired ->
+                    tokenFailure = "Your sign-in token expired. " +
+                        "Sign in again, then tap Retry."
                 com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.Rejected ->
                     tokenFailure = "Your sign-in was rejected by the server. " +
                         "Sign in again, then tap Retry."

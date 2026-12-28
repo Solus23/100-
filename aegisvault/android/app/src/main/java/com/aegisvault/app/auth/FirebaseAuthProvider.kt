@@ -154,10 +154,10 @@ class FirebaseAuthProvider(context: Context) : AuthProvider {
         }
     }
 
-    override suspend fun accessToken(): AccessToken? {
+    override suspend fun accessToken(forceRefresh: Boolean): AccessToken? {
         val user = auth?.currentUser ?: return null
         return try {
-            val result = user.getIdToken(false).await()
+            val result = user.getIdToken(forceRefresh).await()
             val token = result.token ?: return null
             AccessToken(token, result.expirationTimestamp)
         } catch (e: Exception) {
