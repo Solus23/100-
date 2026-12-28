@@ -1271,7 +1271,7 @@ class AuthViewModel(
 
     private fun setBusy(busy: Boolean) = _state.update { it.copy(busy = busy, error = null) }
 
-    private companion object {
+    internal companion object {
         const val MIN_PASSWORD_LENGTH = 6
         const val SUCCESS_DELAY_MS = 900L
         /** Backoff-gate cooldown for 429 / certs outcomes (limiter window). */
