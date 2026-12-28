@@ -130,9 +130,10 @@ class BackendAuthException(
         get() {
             var cursor: Throwable? = cause
             repeat(4) {
-                if (cursor is java.net.SocketTimeoutException ||
-                    cursor is java.net.HttpTimeoutException
-                ) return true
+                // OkHttp surfaces connect/read timeouts as
+                // SocketTimeoutException. java.net.http.HttpTimeoutException
+                // does not exist on Android — never reference it here.
+                if (cursor is java.net.SocketTimeoutException) return true
                 cursor = cursor?.cause
             }
             return false
