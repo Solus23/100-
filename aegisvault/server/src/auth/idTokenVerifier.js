@@ -56,29 +56,82 @@ function decodeJsonSegment(segment) {
  * Default key source: fetch Google's SecureToken X.509 certificates and
  * cache the parsed public keys by `kid`.
  */
+/** Bounded so a hung certs endpoint surfaces as CERTS_UNAVAILABLE (a
+ * retryable 503 upstream) instead of hanging the exchange until the
+ * client times out. 10s rather than the first-cut 5s: on a just-woken
+ * free-tier instance, DNS + TLS to googleapis.com can legitimately eat
+ * most of 5s, and every exchange that lost that race failed — live
+ * evidence: zero completed exchanges against production while cold
+ * instances kept answering 503 AUTH_CERTS_UNAVAILABLE. */
+const CERTS_FETCH_TIMEOUT_MS = 10_000;
+/** One quick retry absorbs a single dropped connection mid-wake. */
+const CERTS_FETCH_ATTEMPTS = 2;
+const CERTS_RETRY_DELAY_MS = 250;
+
 export function createGoogleSigningKeyResolver({ fetchImpl = fetch, certsUrl = FIREBASE_CERTS_URL } = {}) {
   const cache = new Map(); // kid -> KeyObject
   let fetchedAt = 0;
+  let inflight = null;
 
-  async function refresh() {
-    // Bounded so a hung certs endpoint surfaces as CERTS_UNAVAILABLE
-    // (a retryable 503 upstream) instead of hanging the exchange until
-    // the client times out.
-    const response = await fetchImpl(certsUrl, { signal: AbortSignal.timeout(5_000) });
+  async function fetchCertsOnce() {
+    const response = await fetchImpl(certsUrl, {
+      signal: AbortSignal.timeout(CERTS_FETCH_TIMEOUT_MS),
+    });
     if (!response.ok) {
       throw new IdTokenError('CERTS_UNAVAILABLE', 'Could not load signing certificates');
     }
-    const certs = await response.json();
-    cache.clear();
-    for (const [kid, pem] of Object.entries(certs)) {
-      try {
-        cache.set(kid, new X509Certificate(pem).publicKey);
-      } catch {
-        log.warn('skipping unparsable signing certificate', { kid });
-      }
-    }
-    fetchedAt = Date.now();
+    return response.json();
   }
+
+  async function refresh() {
+    // Single-flight: concurrent exchanges (and the startup prefetch
+    // below) share one fetch instead of stampeding the endpoint.
+    if (inflight) return inflight;
+    inflight = (async () => {
+      let lastError;
+      for (let attempt = 1; attempt <= CERTS_FETCH_ATTEMPTS; attempt += 1) {
+        try {
+          const certs = await fetchCertsOnce();
+          cache.clear();
+          for (const [kid, pem] of Object.entries(certs)) {
+            try {
+              cache.set(kid, new X509Certificate(pem).publicKey);
+            } catch {
+              log.warn('skipping unparsable signing certificate', { kid });
+            }
+          }
+          fetchedAt = Date.now();
+          return;
+        } catch (error) {
+          lastError = error;
+          if (attempt < CERTS_FETCH_ATTEMPTS) {
+            await new Promise((resolve) => setTimeout(resolve, CERTS_RETRY_DELAY_MS));
+          }
+        }
+      }
+      // Sanitized diagnostics: enough to tell timeout vs DNS vs reset
+      // apart in the server log; the client still only ever sees
+      // CERTS_UNAVAILABLE (verifyIdToken normalizes raw errors).
+      log.warn('signing cert fetch failed', {
+        attempts: CERTS_FETCH_ATTEMPTS,
+        error: String(lastError?.name ?? 'Error'),
+        message: String(lastError?.message ?? lastError),
+        causeCode: lastError?.cause?.code ? String(lastError.cause.code) : undefined,
+      });
+      throw lastError;
+    })();
+    try {
+      await inflight;
+    } finally {
+      inflight = null;
+    }
+  }
+
+  // Warm the cache at startup, in parallel with boot, instead of making
+  // the first post-wake exchange race DNS+TLS against the fetch timeout
+  // alone. Fire-and-forget: failures are logged by refresh() and, if the
+  // endpoint is still unreachable at first use, surface there as before.
+  refresh().catch(() => {});
 
   return async function resolveKey(kid) {
     const fresh = Date.now() - fetchedAt < 6 * 60 * 60 * 1000;
