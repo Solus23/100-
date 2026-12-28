@@ -187,3 +187,35 @@ test('an unknown kid with failing cert fetch still errors', async () => {
   const resolveKey = createGoogleSigningKeyResolver({ fetchImpl });
   await assert.rejects(resolveKey('no-such-kid'), /network down/);
 });
+
+test('cert fetch is retried once: a first failure still resolves via the retry', async () => {
+  // Live failure shape: on a just-woken instance the first fetch loses
+  // the DNS+TLS race and times out; the retry (250ms later, sockets
+  // warm) succeeds. Prefetch + first resolve share the single flight.
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) throw new Error('connection reset');
+    return { ok: true, json: async () => ({ 'test-kid': TEST_CERT_PEM }) };
+  };
+  const resolveKey = createGoogleSigningKeyResolver({ fetchImpl });
+  const key = await resolveKey('test-kid');
+  assert.ok(key, 'retry must populate the cache');
+  assert.equal(calls, 2);
+});
+
+test('resolver prefetches certs at startup so the first exchange need not fetch', async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return { ok: true, json: async () => ({ 'test-kid': TEST_CERT_PEM }) };
+  };
+  const resolveKey = createGoogleSigningKeyResolver({ fetchImpl });
+  // Let the fire-and-forget prefetch land, then prove resolution is a
+  // pure cache hit: no second fetch for the first real lookup.
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(calls, 1, 'prefetch fetched exactly once');
+  const key = await resolveKey('test-kid');
+  assert.ok(key);
+  assert.equal(calls, 1, 'first resolution used the prefetched cache');
+});
