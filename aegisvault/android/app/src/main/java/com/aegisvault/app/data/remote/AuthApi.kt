@@ -11,6 +11,8 @@ import com.aegisvault.app.data.remote.dto.AvatarRequest
 import com.aegisvault.app.data.remote.dto.AvatarResponse
 import com.aegisvault.app.data.remote.dto.AvatarUniverseRequest
 import com.aegisvault.app.data.remote.dto.AvatarUniverseResponse
+import com.aegisvault.app.data.remote.dto.BeginDeletionRequest
+import com.aegisvault.app.data.remote.dto.DeletionResponse
 import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.Body
@@ -88,4 +90,30 @@ interface AuthApi {
     suspend fun revokeOtherDevices(
         @Header("Authorization") bearer: String,
     ): Response<RevokeOthersResponse>
+
+    /**
+     * Starts permanent account deletion. The bridge verifies the typed
+     * DELETE confirmation and a FRESH Firebase ID token (recent
+     * reauthentication), then runs the durable owner-scoped cleanup job.
+     */
+    @POST("auth/delete-account")
+    suspend fun beginDeletion(
+        @Header("Authorization") bearer: String,
+        @Body body: BeginDeletionRequest,
+    ): Response<DeletionResponse>
+
+    /** Polls the caller's deletion job (works while pending-deletion). */
+    @GET("auth/delete-account/status")
+    suspend fun deletionStatus(
+        @Header("Authorization") bearer: String,
+    ): Response<DeletionResponse>
+
+    /**
+     * Completes deletion after the client deleted its own Firebase user
+     * (the no-service-account path). 409 while vault-side cleanup runs.
+     */
+    @POST("auth/delete-account/finalize")
+    suspend fun finalizeDeletion(
+        @Header("Authorization") bearer: String,
+    ): Response<DeletionResponse>
 }

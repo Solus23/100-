@@ -5,6 +5,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import javax.crypto.Cipher
 
 /**
  * Thin wrapper around [BiometricPrompt] with a coroutine-friendly callback.
@@ -68,6 +69,68 @@ class BiometricGate(private val activity: FragmentActivity) {
             .build()
 
         prompt.authenticate(info)
+    }
+
+    /**
+     * Authenticates against a [BiometricPrompt.CryptoObject] cipher. Success
+     * hands back the AUTHENTICATED cipher (the only one the Keystore will
+     * let perform the cryptographic operation) — the prompt is part of the
+     * security boundary, not a UI decoration: without it the cipher throws
+     * `UserNotAuthenticatedException` on use.
+     *
+     * BIOMETRIC_STRONG only: device-credential fallback stays available as
+     * the vault PIN field beside this prompt, and a CryptoObject key must
+     * not be satisfiable by the weaker lock-screen credential alone.
+     */
+    fun authenticateWithCrypto(
+        cipher: Cipher,
+        title: String,
+        subtitle: String,
+        onSuccess: (Cipher) -> Unit,
+        onError: (Result) -> Unit,
+    ) {
+        val manager = BiometricManager.from(activity)
+        if (manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) !=
+            BiometricManager.BIOMETRIC_SUCCESS
+        ) {
+            onError(Result.Unavailable)
+            return
+        }
+        val prompt = BiometricPrompt(
+            activity,
+            ContextCompat.getMainExecutor(activity),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    val authenticated = result.cryptoObject?.cipher
+                    if (authenticated != null) {
+                        onSuccess(authenticated)
+                    } else {
+                        onError(Result.Failed(-1, "Biometric confirmation failed"))
+                    }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    when (errorCode) {
+                        BiometricPrompt.ERROR_USER_CANCELED,
+                        BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                        BiometricPrompt.ERROR_CANCELED,
+                        -> onError(Result.Cancelled)
+                        else -> onError(Result.Failed(errorCode, errString.toString()))
+                    }
+                }
+
+                override fun onAuthenticationFailed() {
+                    // Single failed attempt; the dialog stays up.
+                }
+            },
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setConfirmationRequired(false)
+            .build()
+        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
     }
 
     companion object {

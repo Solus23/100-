@@ -13,6 +13,7 @@ import {
   normalisePatch,
   normaliseUuid,
 } from '../lib/validation.js';
+import { ownerIdOf } from '../middleware/sessionAuth.js';
 
 const log = logger.child({ mod: 'items' });
 
@@ -40,7 +41,9 @@ export function createItemsRouter({ store, gateway }) {
       // both, and the response envelope stays identical.
       const trashed = req.query.trashed === '1' || req.query.trashed === 'true';
 
-      const items = await store.list({ category, folderId, tag, limit, offset, trashed });
+      // Owner scope: a session sees only its own rows; the legacy-secret
+      // pool sees only unowned rows (ownerIdOf -> null).
+      const items = await store.list({ category, folderId, tag, limit, offset, trashed, ownerId: ownerIdOf(req) });
       res.set('Cache-Control', 'no-store');
       res.json({ items, count: items.length, limit, offset });
     } catch (error) {
@@ -83,6 +86,7 @@ export function createItemsRouter({ store, gateway }) {
         afterUpdatedAt,
         afterId,
         limit: limit + 1,
+        ownerId: ownerIdOf(req),
       });
       const hasMore = fetched.length > limit;
       const changes = fetched.slice(0, limit).map((entry) => ({
@@ -107,7 +111,7 @@ export function createItemsRouter({ store, gateway }) {
   router.get('/:id', async (req, res, next) => {
     try {
       const id = normaliseUuid(req.params.id);
-      const item = await store.getById(id);
+      const item = await store.getById(id, ownerIdOf(req));
       if (!item) throw notFound(`Vault item ${id} not found`);
       res.json({ item });
     } catch (error) {
@@ -119,7 +123,7 @@ export function createItemsRouter({ store, gateway }) {
     try {
       const id = normaliseUuid(req.params.id);
       const patch = normalisePatch(req.body ?? {});
-      const item = await store.update(id, patch);
+      const item = await store.update(id, patch, ownerIdOf(req));
       if (!item) throw notFound(`Vault item ${id} not found`);
       log.info('updated vault item', { id, fields: Object.keys(patch) });
       res.json({ item });
@@ -141,7 +145,7 @@ export function createItemsRouter({ store, gateway }) {
       if (typeof store.setTrashed !== 'function') {
         throw notFound('This store does not support the trash', { code: 'TRASH_UNSUPPORTED' });
       }
-      const item = await store.setTrashed(id, true);
+      const item = await store.setTrashed(id, true, ownerIdOf(req));
       if (!item) throw notFound(`Vault item ${id} not found`);
       log.info('item moved to trash', { id });
       res.json({ item });
@@ -157,7 +161,7 @@ export function createItemsRouter({ store, gateway }) {
       if (typeof store.setTrashed !== 'function') {
         throw notFound('This store does not support the trash', { code: 'TRASH_UNSUPPORTED' });
       }
-      const item = await store.setTrashed(id, false);
+      const item = await store.setTrashed(id, false, ownerIdOf(req));
       if (!item) throw notFound(`Vault item ${id} not found`);
       log.info('item restored from trash', { id });
       res.json({ item });
@@ -193,12 +197,12 @@ export function createItemsRouter({ store, gateway }) {
         // first-page fetch silently left everything past MAX_LIMIT behind
         // while the client mirrored a full purge locally.
         for (let offset = 0; ; offset += MAX_LIMIT) {
-          const page = await store.list({ limit: MAX_LIMIT, offset, trashed: true });
+          const page = await store.list({ limit: MAX_LIMIT, offset, trashed: true, ownerId: ownerIdOf(req) });
           expired.push(...page);
           if (page.length < MAX_LIMIT) break;
         }
       } else {
-        expired.push(...(await store.listExpiredTrash(30)));
+        expired.push(...(await store.listExpiredTrash(30, ownerIdOf(req))));
       }
 
       const dryRun = req.query.dryRun === '1' || req.query.dryRun === 'true';
@@ -242,7 +246,7 @@ export function createItemsRouter({ store, gateway }) {
           ? await gateway.channelForItem(item.channel_id)
           : undefined;
         await gateway.deleteMessages(ids, channelRef);
-        await store.remove(item.id);
+        await store.remove(item.id, item.owner_id === undefined ? undefined : item.owner_id);
         purged.push(item.id);
       }
 
@@ -278,7 +282,7 @@ export function createItemsRouter({ store, gateway }) {
       const listAll = async (trashed) => {
         const all = [];
         for (let offset = 0; ; offset += MAX_LIMIT) {
-          const page = await store.list({ limit: MAX_LIMIT, offset, trashed });
+          const page = await store.list({ limit: MAX_LIMIT, offset, trashed, ownerId: ownerIdOf(req) });
           all.push(...page);
           if (page.length < MAX_LIMIT) break;
         }
@@ -333,7 +337,7 @@ export function createItemsRouter({ store, gateway }) {
 
       const removed = [];
       for (const item of missing) {
-        if (!dryRun) await store.remove(item.id);
+        if (!dryRun) await store.remove(item.id, item.owner_id === undefined ? undefined : item.owner_id);
         removed.push(item.id);
       }
       log.info('reconciled with telegram', { checked: items.length, removed: removed.length, dryRun });
@@ -347,7 +351,7 @@ export function createItemsRouter({ store, gateway }) {
   router.delete('/:id', async (req, res, next) => {
     try {
       const id = normaliseUuid(req.params.id);
-      const item = await store.getById(id);
+      const item = await store.getById(id, ownerIdOf(req));
       if (!item) throw notFound(`Vault item ${id} not found`);
 
       // Telegram first: if the deletes fail we keep the row so the client can
@@ -361,7 +365,7 @@ export function createItemsRouter({ store, gateway }) {
         : undefined;
       const deleted = await gateway.deleteMessages(ids, channelRef);
 
-      const removed = await store.remove(id);
+      const removed = await store.remove(id, ownerIdOf(req));
       log.info('deleted vault item', {
         id,
         tgMessageIds: ids,

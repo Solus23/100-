@@ -13,11 +13,22 @@ import { randomUUID } from 'node:crypto';
 
 const CATEGORY_ORDER = ['PHOTOS', 'VIDEOS', 'MUSIC', 'DOCS', 'APKS', 'AUDIO', 'OTHER'];
 
+/**
+ * Ownership scope test (mirrors PostgresVaultStore.ownerPredicate):
+ * undefined = unscoped (internal), null = legacy pool (unowned rows),
+ * string = that account's rows only.
+ */
+function ownerMatches(row, ownerId) {
+  if (ownerId === undefined) return true;
+  const owned = row?.owner_id ?? null;
+  return owned === ownerId;
+}
+
 export class FileVaultStore {
   constructor() {
     /** @type {Map<string, Record<string, unknown>>} */
     this.rows = new Map();
-    /** @type {Map<string, string>} id -> ISO deleted_at, for the sync change feed. */
+    /** @type {Map<string, { at: string, ownerId: string|null }>} id -> deletion record, for the sync change feed. */
     this.tombstones = new Map();
   }
 
@@ -25,8 +36,10 @@ export class FileVaultStore {
     return 'memory';
   }
 
-  async list({ category, folderId, tag, limit, offset, trashed = false } = {}) {
-    let rows = [...this.rows.values()].filter((row) => Boolean(row.is_trashed) === Boolean(trashed));
+  async list({ category, folderId, tag, limit, offset, trashed = false, ownerId } = {}) {
+    let rows = [...this.rows.values()]
+      .filter((row) => Boolean(row.is_trashed) === Boolean(trashed))
+      .filter((row) => ownerMatches(row, ownerId));
     if (category) rows = rows.filter((row) => row.category === category);
     if (folderId !== undefined) rows = rows.filter((row) => (row.folder_id ?? null) === (folderId ?? null));
     if (tag) rows = rows.filter((row) => Array.isArray(row.tags) && row.tags.includes(tag));
@@ -42,12 +55,13 @@ export class FileVaultStore {
     return sliced.map((row) => ({ ...row }));
   }
 
-  async getById(id) {
+  async getById(id, ownerId) {
     const row = this.rows.get(id);
-    return row ? { ...row } : null;
+    if (!row || !ownerMatches(row, ownerId)) return null;
+    return { ...row };
   }
 
-  async getByTelegramMessageId(messageId, channelId) {
+  async getByTelegramMessageId(messageId, channelId, ownerId) {
     const numeric = Number(messageId);
     // Telegram message ids are only unique inside one channel, so an exact
     // channel match wins; the unfiltered fallback keeps legacy rows (written
@@ -57,7 +71,7 @@ export class FileVaultStore {
       (row.thumb_message_id !== null &&
         row.thumb_message_id !== undefined &&
         Number(row.thumb_message_id) === numeric);
-    const candidates = [...this.rows.values()].filter(matches);
+    const candidates = [...this.rows.values()].filter(matches).filter((row) => ownerMatches(row, ownerId));
     const scoped = channelId
       ? candidates.filter((row) => (row.channel_id ?? null) === channelId)
       : [];
@@ -88,6 +102,7 @@ export class FileVaultStore {
       part_index: input.part_index ?? null,
       total_parts: input.total_parts ?? null,
       channel_id: input.channel_id ?? null,
+      owner_id: input.owner_id ?? null,
       content_sha256: input.content_sha256 ?? null,
       is_trashed: Boolean(input.is_trashed),
       created_at: now,
@@ -98,9 +113,9 @@ export class FileVaultStore {
     return { ...row };
   }
 
-  async update(id, patch) {
+  async update(id, patch, ownerId) {
     const row = this.rows.get(id);
-    if (!row) return null;
+    if (!row || !ownerMatches(row, ownerId)) return null;
     const allowed = ['encrypted_name', 'category', 'folder_id', 'tags'];
     for (const key of allowed) {
       if (patch[key] !== undefined) row[key] = patch[key];
@@ -109,17 +124,18 @@ export class FileVaultStore {
     return { ...row };
   }
 
-  async setTrashed(id, trashed) {
+  async setTrashed(id, trashed, ownerId) {
     const row = this.rows.get(id);
-    if (!row) return null;
+    if (!row || !ownerMatches(row, ownerId)) return null;
     row.is_trashed = Boolean(trashed);
     row.updated_at = new Date().toISOString();
     return { ...row };
   }
 
-  async listExpiredTrash(olderThanDays = 30) {
+  async listExpiredTrash(olderThanDays = 30, ownerId) {
     const cutoff = Date.now() - Math.max(0, Math.floor(olderThanDays)) * 86_400_000;
     return [...this.rows.values()]
+      .filter((row) => ownerMatches(row, ownerId))
       .filter((row) => row.is_trashed && new Date(row.updated_at).getTime() < cutoff)
       .sort((a, b) => new Date(a.updated_at) - new Date(b.updated_at))
       .map((row) => ({ ...row }));
@@ -132,19 +148,24 @@ export class FileVaultStore {
    * exactly the cursor timestamp are included when cursorId is '' (the
    * client's overlap window), otherwise strictly after the cursor pair.
    */
-  async listChanges({ afterUpdatedAt = null, afterId = '', limit = 500 } = {}) {
+  async listChanges({ afterUpdatedAt = null, afterId = '', limit = 500, ownerId } = {}) {
     const afterMs = afterUpdatedAt ? new Date(afterUpdatedAt).getTime() : 0;
     const cursorId = afterId ?? '';
     const after = (ms, id) =>
       ms > afterMs || (ms === afterMs && (cursorId === '' || String(id) > cursorId));
     const entries = [];
     for (const row of this.rows.values()) {
+      if (!ownerMatches(row, ownerId)) continue;
       const ms = new Date(row.updated_at).getTime();
       if (after(ms, row.id)) entries.push({ ...row, changed_at: row.updated_at, deleted: false });
     }
-    for (const [id, deletedAt] of this.tombstones) {
-      const ms = new Date(deletedAt).getTime();
-      if (after(ms, id)) entries.push({ id, deleted: true, changed_at: deletedAt });
+    for (const [id, tombstone] of this.tombstones) {
+      // Tombstones persist as plain ISO strings in older files; normalise.
+      const at = typeof tombstone === 'string' ? tombstone : tombstone.at;
+      const tombstoneOwner = typeof tombstone === 'string' ? null : tombstone.ownerId;
+      if (!ownerMatches({ owner_id: tombstoneOwner }, ownerId)) continue;
+      const ms = new Date(at).getTime();
+      if (after(ms, id)) entries.push({ id, deleted: true, changed_at: at });
     }
     entries.sort((a, b) => {
       const byTime = new Date(a.changed_at) - new Date(b.changed_at);
@@ -153,18 +174,41 @@ export class FileVaultStore {
     return entries.slice(0, limit);
   }
 
-  async remove(id) {
+  async remove(id, ownerId) {
     const row = this.rows.get(id);
-    if (!row) return null;
+    if (!row || !ownerMatches(row, ownerId)) return null;
     this.rows.delete(id);
-    this.tombstones.set(id, new Date().toISOString());
+    this.tombstones.set(id, { at: new Date().toISOString(), ownerId: row.owner_id ?? null });
     return { ...row };
   }
 
-  async stats() {
+  /** Assigns every still-unowned (legacy-pool) row to `accountId`. */
+  async claimUnownedItems(accountId) {
+    let claimed = 0;
+    for (const row of this.rows.values()) {
+      if ((row.owner_id ?? null) === null) {
+        row.owner_id = accountId;
+        claimed += 1;
+      }
+    }
+    return claimed;
+  }
+
+  /** Every row owned by `ownerId`, trashed or not (deletion worker). */
+  async listAllByOwner(ownerId) {
+    return [...this.rows.values()]
+      .filter((row) => (row.owner_id ?? null) === ownerId)
+      .sort((a, b) => {
+        const byDate = new Date(a.created_at) - new Date(b.created_at);
+        return byDate !== 0 ? byDate : String(a.id).localeCompare(String(b.id));
+      })
+      .map((row) => ({ ...row }));
+  }
+
+  async stats(ownerId) {
     // Canonical shape (see PostgresVaultStore.stats): live rows only,
     // trashed counted separately, `bytes` aliases totalBytes.
-    const rows = [...this.rows.values()];
+    const rows = [...this.rows.values()].filter((row) => ownerMatches(row, ownerId));
     const live = rows.filter((row) => !row.is_trashed);
     const byCategory = Object.fromEntries(CATEGORY_ORDER.map((c) => [c, 0]));
     let totalBytes = 0;

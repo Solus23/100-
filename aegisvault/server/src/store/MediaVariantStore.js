@@ -97,6 +97,20 @@ export function createMemoryMediaStore() {
       job.updated_at = nowIso();
       return toWireJob(job);
     },
+    async deleteByItemIds(itemIds) {
+      const wanted = new Set(itemIds);
+      let removed = 0;
+      for (let i = variants.length - 1; i >= 0; i -= 1) {
+        if (wanted.has(variants[i].item_id)) {
+          variants.splice(i, 1);
+          removed += 1;
+        }
+      }
+      for (let i = jobs.length - 1; i >= 0; i -= 1) {
+        if (wanted.has(jobs[i].item_id)) jobs.splice(i, 1);
+      }
+      return removed;
+    },
   };
 }
 
@@ -146,6 +160,17 @@ function createPostgresMediaStore(pool) {
       );
       return rows[0] ? toWireJob(rows[0]) : null;
     },
+    async deleteByItemIds(itemIds) {
+      if (!itemIds.length) return 0;
+      const { rowCount: variantRows } = await pool.query(
+        'DELETE FROM vault_item_variants WHERE item_id = ANY($1::uuid[])',
+        [itemIds],
+      );
+      await pool.query('DELETE FROM media_processing_jobs WHERE item_id = ANY($1::uuid[])', [
+        itemIds,
+      ]);
+      return variantRows ?? 0;
+    },
   };
 }
 
@@ -174,5 +199,6 @@ export function createMediaStore({ resolvePool }) {
     listJobs: delegate('listJobs'),
     findActiveJob: delegate('findActiveJob'),
     updateJob: delegate('updateJob'),
+    deleteByItemIds: delegate('deleteByItemIds'),
   };
 }

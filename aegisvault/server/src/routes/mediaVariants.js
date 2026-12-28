@@ -19,17 +19,19 @@ import { Router } from 'express';
 import { badRequest, notFound, unauthorized } from '../lib/errors.js';
 import { createMediaStore } from '../store/MediaVariantStore.js';
 import { processJob } from '../media/mediaWorker.js';
+import { ownerIdOf } from '../middleware/sessionAuth.js';
 
 export function createMediaRouter({ config, store, mediaStore }) {
   const router = Router();
 
   async function loadOwnedItem(req, id) {
-    const item = await store.getById(id);
+    // Strictly owner-scoped: a session resolves only its own rows; the
+    // legacy-secret pool resolves only unowned rows. Anything else is a
+    // 404 indistinguishable from missing, so ids cannot be probed across
+    // accounts. (Before the owner migration this tolerated unowned rows
+    // for any session; the first-account claim removes that pool.)
+    const item = await store.getById(id, ownerIdOf(req));
     if (!item) throw notFound('Item not found');
-    const accountId = req.account?.id ?? null;
-    if (accountId && item.owner_id && item.owner_id !== accountId) {
-      throw notFound('Item not found');
-    }
     return item;
   }
 
@@ -91,7 +93,10 @@ export function createMediaRouter({ config, store, mediaStore }) {
         itemId: item.id,
         original: {
           label: 'Original',
-          streamPath: `/stream/${item.tg_message_id}`,
+          // Item-addressed so the stream route can enforce ownership
+          // without a message-id scan.
+          streamPath: `/stream/${item.tg_message_id}?item_id=${encodeURIComponent(item.id)}` +
+            (item.channel_id ? `&channel_id=${encodeURIComponent(item.channel_id)}` : ''),
           mimeType: item.mime_type,
         },
         variants,

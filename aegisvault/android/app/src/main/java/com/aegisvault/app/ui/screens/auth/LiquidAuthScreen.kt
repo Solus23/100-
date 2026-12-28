@@ -278,6 +278,29 @@ private fun TeleVaultLoginScreen(state: AuthViewModel.UiState, viewModel: AuthVi
         subtitle = "Sign in to open your vault. Your files stay encrypted on this device.",
     ) {
         Banners(state, onErrorRetry = viewModel::dismissError)
+        // Invite-only deployment: until a valid code is redeemed the gate
+        // stays down. The code is presented exactly once and never stored.
+        if (state.inviteRequired) {
+            AuthenticationTextField(
+                value = state.inviteCode,
+                onValueChange = viewModel::onInviteCodeChange,
+                label = "Invitation code",
+                supportingText = "Enter the one-time code you were given to finish creating your account.",
+                modifier = Modifier.fillMaxWidth(),
+                imeAction = ImeAction.Done,
+                onKeyboardAction = { viewModel.submitInviteCode() },
+                enabled = !state.busy,
+                isError = state.error != null,
+            )
+            PrimaryActionButton(
+                text = "Use invitation code",
+                onClick = { viewModel.submitInviteCode() },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = state.inviteCode.isNotBlank() && !state.busy,
+                busy = state.busy,
+                busyText = "Checking code…",
+            )
+        }
         GoogleLoginButton(
             onClick = { viewModel.signInWithGoogle(context) },
             modifier = Modifier.fillMaxWidth(),
@@ -456,6 +479,8 @@ private fun TeleVaultRegisterScreen(state: AuthViewModel.UiState, viewModel: Aut
             modifier = Modifier.fillMaxWidth(),
             keyboardType = KeyboardType.Email,
             imeAction = ImeAction.Next,
+            // (invite card above stays visible; email flow below is for
+            //  returning users of an invite-only deployment)
             onKeyboardAction = { passwordFocus.requestFocus() },
             enabled = !state.busy,
             isError = emailHint != null,

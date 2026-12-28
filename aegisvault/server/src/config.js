@@ -273,6 +273,33 @@ export function loadConfig(env = process.env) {
         // is treated as a benign retry (lost response / duplicate request)
         // instead of theft. 0 disables the grace (strict replay revocation).
         refreshReuseGraceSec: readInt('AUTH_REFRESH_REUSE_GRACE_SEC', { fallback: 60, min: 0, max: 600 }),
+        // Private five-user deployment: invite-only registration with a
+        // server-side account cap. Off by default so local dev/tests keep
+        // the transitional behaviour; the production blueprint sets
+        // INVITE_ONLY=true. APPROVED_EMAILS is a comma-separated allowlist
+        // (compared lowercase); invitation codes are minted server-side via
+        // POST /auth/invites under INVITE_ADMIN_TOKEN and stored hashed.
+        inviteOnly: readBool('INVITE_ONLY', { fallback: false }),
+        maxAccounts: readInt('MAX_ACCOUNTS', { fallback: 5, min: 1, max: 1000 }),
+        approvedEmails: readString('APPROVED_EMAILS', { required: false })
+          .split(',')
+          .map((email) => email.trim().toLowerCase())
+          .filter(Boolean),
+        inviteAdminToken: readString('INVITE_ADMIN_TOKEN', { required: false }),
+        // When the first account is created on a deployment whose data
+        // predates ownership, claim the unowned (legacy-secret) items and
+        // key-backup row for it — see sessionService exchange and
+        // docs/AUTH_OWNER_MIGRATION.md. Off in code; the blueprint enables
+        // it for the private deployment whose 10 legacy items are the
+        // owner's own pre-auth test data.
+        claimUnownedOnFirstAccount: readBool('CLAIM_UNOWNED_ON_FIRST_ACCOUNT', { fallback: false }),
+        // Account deletion requires a Firebase auth_time this fresh.
+        deletionRecentAuthSec: readInt('DELETION_RECENT_AUTH_SEC', { fallback: 600, min: 60, max: 3600 }),
+        // Optional Firebase Admin service-account JSON (server-side only,
+        // never in the APK) enabling server-side Firebase-user deletion
+        // during account deletion. Absent = that step stays pending and
+        // the client deletes its own Firebase user instead.
+        firebaseServiceAccountJson: readString('FIREBASE_SERVICE_ACCOUNT_JSON', { required: false }),
       }),
       logLevel: readString('LOG_LEVEL', { required: false, fallback: DEFAULTS.LOG_LEVEL }),
       nodeEnv: process.env.NODE_ENV ?? 'development',

@@ -14,13 +14,17 @@
  *
  * Storage layout, in `TG_CHANNEL_ID`:
  *
- *   caption  `#VAULT_INDEX_BACKUP|v1|<iso timestamp>|<sha256 of ciphertext>`
+ *   caption  `#VAULT_INDEX_BACKUP|v1|<iso timestamp>|<sha256 of ciphertext>|o=<owner>`
  *   file     `vault_index.enc` (application/octet-stream, forceDocument)
  *
  * The caption carries a hashtag so the channel stays searchable/legible, a
  * version for future format changes, a timestamp because message ids are not
- * monotonic across channels, and a digest so the client can detect a truncated
- * download before it tries to decrypt.
+ * monotonic across channels, a digest so the client can detect a truncated
+ * download before it tries to decrypt, and the owning account id so several
+ * private accounts can share one channel: reads and deletes are scoped to
+ * the caller's owner segment, and the deletion worker uses the same segment
+ * to remove only that account's snapshots. Captions written before owner
+ * tagging parse as the `legacy` pool.
  *
  * "Latest" is the highest message id carrying a `#VAULT_INDEX_BACKUP` caption.
  * Searching the channel rather than keeping a pointer row in Postgres is
@@ -33,6 +37,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { logger, errorContext } from '../lib/logger.js';
 import { HttpError, badRequest, notFound } from '../lib/errors.js';
+import { ownerIdOf } from '../middleware/sessionAuth.js';
+import { keyBackupOwnerOf } from '../store/KeyBackupStore.js';
 
 const log = logger.child({ mod: 'backup' });
 
@@ -55,17 +61,21 @@ export const BACKUP_FILE_NAME = 'vault_index.enc';
  */
 export function parseBackupCaption(caption) {
   if (typeof caption !== 'string' || !caption.startsWith(BACKUP_TAG)) return null;
-  const [, version, createdAt, sha256] = caption.split('|');
+  const [, version, createdAt, sha256, ownerSegment] = caption.split('|');
   return {
     version: version ?? '',
     createdAt: createdAt ?? '',
     sha256: sha256 ?? '',
+    owner:
+      typeof ownerSegment === 'string' && ownerSegment.startsWith('o=') && ownerSegment.length > 2
+        ? ownerSegment.slice(2)
+        : 'legacy',
   };
 }
 
 /** Builds the caption written when a snapshot is uploaded. */
-export function buildBackupCaption({ createdAt, sha256 }) {
-  return `${BACKUP_TAG}|${BACKUP_VERSION}|${createdAt}|${sha256}`;
+export function buildBackupCaption({ createdAt, sha256, ownerId = 'legacy' }) {
+  return `${BACKUP_TAG}|${BACKUP_VERSION}|${createdAt}|${sha256}|o=${ownerId}`;
 }
 
 export function createBackupRouter({ gateway, tempStorage, config }) {
@@ -79,7 +89,7 @@ export function createBackupRouter({ gateway, tempStorage, config }) {
    */
   router.get('/index', async (req, res, next) => {
     try {
-      const latest = await findLatestBackup(gateway);
+      const latest = await findLatestBackup(gateway, { ownerId: ownerIdOf(req) });
       if (!latest) {
         throw notFound('No index snapshot has been backed up yet', { code: 'NO_BACKUP' });
       }
@@ -184,7 +194,7 @@ export function createBackupRouter({ gateway, tempStorage, config }) {
         fileName: BACKUP_FILE_NAME,
         size: blob.size,
         mimeType: 'application/octet-stream',
-        caption: buildBackupCaption({ createdAt, sha256 }),
+        caption: buildBackupCaption({ createdAt, sha256, ownerId: keyBackupOwnerOf(ownerIdOf(req)) }),
         // Always the primary channel: the index has to be findable when every
         // other setting is gone, so it must not depend on category routing.
         channelRef: await gateway.primaryChannel(),
@@ -224,7 +234,7 @@ export function createBackupRouter({ gateway, tempStorage, config }) {
    */
   router.get('/latest', async (req, res, next) => {
     try {
-      const latest = await findLatestBackup(gateway);
+      const latest = await findLatestBackup(gateway, { ownerId: ownerIdOf(req) });
       if (!latest) {
         throw notFound('No index snapshot has been backed up yet', { code: 'NO_BACKUP' });
       }
@@ -253,7 +263,7 @@ export function createBackupRouter({ gateway, tempStorage, config }) {
    */
   router.get('/latest/blob', async (req, res, next) => {
     try {
-      const latest = await findLatestBackup(gateway);
+      const latest = await findLatestBackup(gateway, { ownerId: ownerIdOf(req) });
       if (!latest) {
         throw notFound('No index snapshot has been backed up yet', { code: 'NO_BACKUP' });
       }
@@ -314,7 +324,8 @@ async function hashFile(filePath) {
  *
  * @returns {Promise<{ messageId: number, size: number, version: string, createdAt: string, sha256: string } | null>}
  */
-async function findLatestBackup(gateway, { limit = 200 } = {}) {
+async function findLatestBackup(gateway, { limit = 200, ownerId = null } = {}) {
+  const ownerSegment = keyBackupOwnerOf(ownerId);
   const messages = await gateway.recentMessages(limit);
   let best = null;
 
@@ -322,6 +333,7 @@ async function findLatestBackup(gateway, { limit = 200 } = {}) {
     if (!message?.message) continue;
     const parsed = parseBackupCaption(message.message);
     if (!parsed) continue;
+    if ((parsed.owner ?? 'legacy') !== ownerSegment) continue;
     const document = message.document ?? message.media?.document;
     if (!document) continue;
 

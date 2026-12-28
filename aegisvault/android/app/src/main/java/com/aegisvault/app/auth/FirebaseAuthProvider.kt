@@ -211,6 +211,73 @@ class FirebaseAuthProvider(context: Context) : AuthProvider {
         }
     }
 
+    /**
+     * Recent-login reauthentication. Password accounts reauthenticate with
+     * the typed password; Google accounts re-run the Credential Manager
+     * flow and reauthenticate with the fresh Google credential. Either
+     * way the fresh `auth_time` is what lets the bridge accept account
+     * deletion seconds later.
+     */
+    override suspend fun reauthenticate(context: Context, password: String?): AuthResult {
+        val user = auth?.currentUser
+            ?: return AuthResult.Error("Your session has expired. Please sign in again.")
+        return try {
+            val credential = when {
+                !password.isNullOrBlank() -> {
+                    val email = user.email
+                        ?: return AuthResult.Error("Reauthentication needs an email account.")
+                    EmailAuthProvider.getCredential(email, password)
+                }
+                user.providerData.any { it.providerId == "google.com" } ->
+                    googleCredential(context)
+                        ?: return AuthResult.Error("Google reauthentication didn't complete. Try again.")
+                else -> return AuthResult.Error("Confirm your sign-in to continue.")
+            }
+            user.reauthenticate(credential).await()
+            AuthResult.Success(user.toAuthUser())
+        } catch (e: GetCredentialCancellationException) {
+            AuthResult.Cancelled
+        } catch (e: Exception) {
+            AuthResult.Error(mapPasswordChangeError(e))
+        }
+    }
+
+    /**
+     * Deletes the Firebase user (permanent). Requires the recent-login
+     * established by [reauthenticate]; Firebase enforces that itself and
+     * fails with ERROR_REQUIRES_RECENT_LOGIN otherwise.
+     */
+    override suspend fun deleteCurrentUser(): AuthResult {
+        val user = auth?.currentUser
+            ?: return AuthResult.Error("Your session has expired. Please sign in again.")
+        return try {
+            user.delete().await()
+            AuthResult.Success(AuthUser(uid = "", email = "", emailVerified = false))
+        } catch (e: Exception) {
+            AuthResult.Error(mapFirebaseError(e))
+        }
+    }
+
+    /** Builds a fresh Google credential via Credential Manager, or null. */
+    private suspend fun googleCredential(context: Context): com.google.firebase.auth.AuthCredential? {
+        val resId = context.resources.getIdentifier(
+            "default_web_client_id", "string", context.packageName,
+        )
+        if (resId == 0) return null
+        val webClientId = context.getString(resId)
+        if (webClientId.isBlank()) return null
+        val option = GetGoogleIdOption.Builder()
+            .setFilterByAuthorizedAccounts(false)
+            .setServerClientId(webClientId)
+            .build()
+        val request = GetCredentialRequest.Builder()
+            .addCredentialOption(option)
+            .build()
+        val response = CredentialManager.create(context).getCredential(context, request)
+        val googleCredential = GoogleIdTokenCredential.createFrom(response.credential.data)
+        return GoogleAuthProvider.getCredential(googleCredential.idToken, null)
+    }
+
     /** Reauth-first password change gets its own copy for wrong-current. */
     private fun mapPasswordChangeError(error: Throwable): String {
         if (error is FirebaseAuthException) {

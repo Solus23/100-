@@ -18,7 +18,8 @@
  */
 import { Router } from 'express';
 import { createHash } from 'node:crypto';
-import { badRequest, unauthorized, notFound, HttpError } from '../lib/errors.js';
+import { badRequest, unauthorized, forbidden, notFound, HttpError } from '../lib/errors.js';
+import { safeEqual } from '../lib/crypto-utils.js';
 
 const MAX_ENVELOPE_CHARS = 65_536;
 
@@ -28,17 +29,43 @@ function bearerToken(req) {
   return match ? match[1].trim() : null;
 }
 
-export function createAuthRouter({ config, sessionService }) {
+export function createAuthRouter({ config, sessionService, deletionWorker = null }) {
   const router = Router();
 
   async function requireSession(req) {
     const token = bearerToken(req);
     const auth = token ? await sessionService.authenticateAccessToken(token) : null;
     if (!auth) throw unauthorized('Invalid or expired access token');
+    // A pending-deletion account may read its status and sign out, but no
+    // /auth writes (avatar, recovery envelope) run while deletion is in
+    // flight — the worker is removing those records.
+    if (
+      auth.account.status === 'pending-deletion' &&
+      (req.method === 'PUT' || req.method === 'PATCH')
+    ) {
+      throw forbidden('This account is being deleted', { code: 'ACCOUNT_PENDING_DELETION' });
+    }
     req.account = auth.account;
     req.session = auth.session;
     req.accessToken = token;
     return auth;
+  }
+
+  // Invite administration (private deployment). Guarded by a server-side
+  // admin token that never ships in the APK; the route 501s when the
+  // token is unconfigured so a missing env var cannot become an open mint.
+  function requireInviteAdmin(req) {
+    const configured = config?.auth?.inviteAdminToken ?? '';
+    if (!configured) {
+      throw new HttpError(501, 'Invitation administration is not configured on this bridge', {
+        code: 'INVITES_NOT_CONFIGURED',
+      });
+    }
+    const presented =
+      req.get('x-invite-admin-token') ?? bearerToken(req) ?? '';
+    if (!presented || !safeEqual(presented, configured)) {
+      throw forbidden('Invalid invitation admin token', { code: 'INVALID_ADMIN_TOKEN' });
+    }
   }
 
   // Per-account generated-avatar configuration. The config is compact
@@ -70,15 +97,17 @@ export function createAuthRouter({ config, sessionService }) {
   });
 
   // Exchange a verified Firebase ID token for short-lived bridge sessions.
+  // `inviteCode` is required for a NEW account when the deployment is
+  // invite-only (enforced server-side in the session service).
   router.post('/session', async (req, res, next) => {
     try {
-      const { idToken, deviceLabel } = req.body ?? {};
+      const { idToken, deviceLabel, inviteCode } = req.body ?? {};
       if (typeof idToken !== 'string' || !idToken) {
         throw badRequest('`idToken` is required');
       }
       let result;
       try {
-        result = await sessionService.exchangeIdToken(idToken, { deviceLabel });
+        result = await sessionService.exchangeIdToken(idToken, { deviceLabel, inviteCode });
       } catch (error) {
         if (error && error.code === 'AUTH_NOT_CONFIGURED') {
           throw new HttpError(501, 'Firebase auth is not configured on this bridge', {
@@ -167,6 +196,103 @@ export function createAuthRouter({ config, sessionService }) {
       const { account, session } = await requireSession(req);
       const revoked = await sessionService.revokeOtherDevices(account.id, session.id);
       res.status(200).json({ revoked });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // ---- permanent account deletion -------------------------------------
+  //
+  // POST /delete-account gates entry (typed DELETE + fresh Firebase
+  // reauthentication, enforced in the session service) and starts the
+  // durable, retryable job. GET /delete-account/status polls it — the
+  // requesting session stays valid for exactly this while pending.
+  // POST /delete-account/finalize is the client-deletes-its-own-Firebase-
+  // user path (no service account configured): it only completes the job
+  // once the worker confirms every vault-side record is already gone.
+  router.post('/delete-account', async (req, res, next) => {
+    try {
+      const { account, session } = await requireSession(req);
+      const { confirm, idToken } = req.body ?? {};
+      const deletion = await sessionService.beginDeletion(account, session.id, {
+        confirm,
+        idToken,
+      });
+      res.status(202).json({ deletion });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/delete-account/status', async (req, res, next) => {
+    try {
+      const { account } = await requireSession(req);
+      const deletion = await sessionService.getDeletionStatus(account.id);
+      res.status(200).json({ deletion });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/delete-account/finalize', async (req, res, next) => {
+    try {
+      const { account } = await requireSession(req);
+      if (!deletionWorker) {
+        throw new HttpError(501, 'Account deletion worker is not available', {
+          code: 'DELETION_WORKER_UNAVAILABLE',
+        });
+      }
+      const job = await deletionWorker.finalizeClientDeletion(account.id);
+      if (!job) {
+        throw new HttpError(409, 'Vault deletion has not finished yet', {
+          code: 'DELETION_NOT_READY',
+        });
+      }
+      res.status(200).json({ deletion: sessionService.publicDeletionJob(job) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // ---- invitation administration ---------------------------------------
+  router.post('/invites', async (req, res, next) => {
+    try {
+      requireInviteAdmin(req);
+      const { emailHint, expiresInDays } = req.body ?? {};
+      let expiresAt = null;
+      if (expiresInDays !== undefined && expiresInDays !== null) {
+        const days = Number(expiresInDays);
+        if (!Number.isFinite(days) || days <= 0 || days > 365) {
+          throw badRequest('`expiresInDays` must be between 1 and 365');
+        }
+        expiresAt = new Date(Date.now() + days * 86_400_000).toISOString();
+      }
+      const { code, invite } = await sessionService.createInviteCode({
+        emailHint: typeof emailHint === 'string' ? emailHint : null,
+        expiresAt,
+      });
+      // The plaintext code exists only in this response.
+      res.status(201).json({ code, invite });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/invites', async (req, res, next) => {
+    try {
+      requireInviteAdmin(req);
+      res.status(200).json({ invites: await sessionService.listInvites() });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.delete('/invites/:id', async (req, res, next) => {
+    try {
+      requireInviteAdmin(req);
+      const revoked = await sessionService.revokeInvite(req.params.id);
+      if (!revoked) throw notFound('Invitation not found');
+      res.status(200).json({ revoked: true });
     } catch (error) {
       next(error);
     }

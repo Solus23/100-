@@ -2,6 +2,8 @@ package com.aegisvault.app.auth
 
 import com.aegisvault.app.data.remote.AuthApi
 import com.aegisvault.app.data.remote.dto.BackendSessionResponse
+import com.aegisvault.app.data.remote.dto.BeginDeletionRequest
+import com.aegisvault.app.data.remote.dto.DeletionJobDto
 import com.aegisvault.app.data.remote.dto.ExchangeSessionRequest
 import com.aegisvault.app.data.remote.dto.RefreshSessionRequest
 import com.aegisvault.app.data.remote.dto.RevokeOthersResponse
@@ -42,6 +44,20 @@ data class BackendDevice(
     val current: Boolean,
 )
 
+/** Snapshot of the account-deletion job (status step attempts; no secrets). */
+data class AccountDeletionStatus(
+    val id: String,
+    /** pending | running | failed | vault-deleted | completed */
+    val status: String,
+    val step: String?,
+    val attempts: Int,
+    val lastError: String?,
+) {
+    val isCompleted: Boolean get() = status == "completed"
+    /** Vault-side data is gone; only the Firebase user remains (client path). */
+    val isAwaitingFirebase: Boolean get() = status == "vault-deleted"
+}
+
 /** Bridge account metadata for the profile header (no secrets, ever). */
 data class BackendAccountProfile(
     val status: String?,
@@ -70,6 +86,21 @@ class BackendAuthException(
     /** Sign-in verification itself is temporarily down (503, e.g. certs fetch). */
     val isAuthUnavailable: Boolean get() = code == "AUTH_CERTS_UNAVAILABLE"
 
+    /** Private deployment: a NEW account needs an invitation code (403). */
+    val isInviteRequired: Boolean get() = code == "INVITE_REQUIRED"
+
+    /** The presented invitation code is unknown, used, revoked or expired (403). */
+    val isInviteInvalid: Boolean get() = code == "INVITE_INVALID"
+
+    /** The private deployment already has its maximum number of accounts (403). */
+    val isAccountLimitReached: Boolean get() = code == "ACCOUNT_LIMIT_REACHED"
+
+    /** This account is being deleted; vault access is locked (403). */
+    val isPendingDeletion: Boolean get() = code == "ACCOUNT_PENDING_DELETION"
+
+    /** Deletion needs a fresher reauthentication than was presented (401). */
+    val isReauthRequired: Boolean get() = code == "REAUTH_REQUIRED"
+
     /**
      * True when the failure says nothing about the session's validity:
      * no response at all (offline, timeout, bridge asleep), rate limited,
@@ -83,6 +114,33 @@ class BackendAuthException(
 interface BackendSessionClient {
     /** Exchange a Firebase ID token for a fresh backend session pair. */
     suspend fun exchange(idToken: String, deviceLabel: String?): BackendSession
+
+    /**
+     * Exchange for a NEW account on an invite-only deployment, presenting
+     * the single-use invitation code. Default delegates to [exchange] so
+     * existing implementations/fakes keep compiling.
+     */
+    suspend fun exchangeWithInvite(
+        idToken: String,
+        deviceLabel: String?,
+        inviteCode: String,
+    ): BackendSession = exchange(idToken, deviceLabel)
+
+    /** Starts permanent account deletion (typed DELETE + fresh ID token). */
+    suspend fun beginDeletion(
+        accessToken: String,
+        confirm: String,
+        freshIdToken: String,
+    ): AccountDeletionStatus =
+        throw BackendAuthException(null, "UNSUPPORTED", "Account deletion is not available")
+
+    /** Current deletion-job snapshot for the caller, or null when none exists. */
+    suspend fun deletionStatus(accessToken: String): AccountDeletionStatus? =
+        throw BackendAuthException(null, "UNSUPPORTED", "Deletion status is not available")
+
+    /** Finalizes deletion after the client deleted its own Firebase user. */
+    suspend fun finalizeDeletion(accessToken: String): AccountDeletionStatus =
+        throw BackendAuthException(null, "UNSUPPORTED", "Deletion finalize is not available")
 
     /** Rotate a still-valid refresh token into a fresh pair. */
     suspend fun refresh(refreshToken: String): BackendSession
@@ -136,9 +194,55 @@ class RetrofitBackendSessionClient(
 ) : BackendSessionClient {
 
     override suspend fun exchange(idToken: String, deviceLabel: String?): BackendSession {
-        val response = call { api.exchangeSession(ExchangeSessionRequest(idToken, deviceLabel ?: defaultDeviceLabel)) }
+        val response = call {
+            api.exchangeSession(ExchangeSessionRequest(idToken, deviceLabel ?: defaultDeviceLabel))
+        }
         return response.toSession()
     }
+
+    override suspend fun exchangeWithInvite(
+        idToken: String,
+        deviceLabel: String?,
+        inviteCode: String,
+    ): BackendSession {
+        val response = call {
+            api.exchangeSession(
+                ExchangeSessionRequest(
+                    idToken = idToken,
+                    deviceLabel = deviceLabel ?: defaultDeviceLabel,
+                    inviteCode = inviteCode,
+                ),
+            )
+        }
+        return response.toSession()
+    }
+
+    override suspend fun beginDeletion(
+        accessToken: String,
+        confirm: String,
+        freshIdToken: String,
+    ): AccountDeletionStatus =
+        request { api.beginDeletion("Bearer $accessToken", BeginDeletionRequest(confirm, freshIdToken)) }
+            .deletion.toStatus()
+            ?: throw BackendAuthException(null, "EMPTY_RESPONSE", "Server returned no deletion job")
+
+    override suspend fun deletionStatus(accessToken: String): AccountDeletionStatus? =
+        request { api.deletionStatus("Bearer $accessToken") }.deletion.toStatus()
+
+    override suspend fun finalizeDeletion(accessToken: String): AccountDeletionStatus =
+        request { api.finalizeDeletion("Bearer $accessToken") }.deletion.toStatus()
+            ?: throw BackendAuthException(null, "EMPTY_RESPONSE", "Server returned no deletion job")
+
+    private fun DeletionJobDto?.toStatus(): AccountDeletionStatus? =
+        this?.let {
+            AccountDeletionStatus(
+                id = it.id,
+                status = it.status,
+                step = it.step,
+                attempts = it.attempts,
+                lastError = it.lastError,
+            )
+        }
 
     override suspend fun refresh(refreshToken: String): BackendSession {
         val response = call { api.refreshSession(RefreshSessionRequest(refreshToken)) }

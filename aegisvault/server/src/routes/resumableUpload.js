@@ -48,6 +48,7 @@ import {
   normaliseSizeBytes,
   normaliseTags,
 } from '../lib/validation.js';
+import { ownerIdOf } from '../middleware/sessionAuth.js';
 
 const log = logger.child({ mod: 'resumable-upload' });
 
@@ -103,11 +104,18 @@ export function createResumableUploadRouter({ uploadService, config, tempStorage
     await fs.utimes(dir, now, now).catch(() => {});
   }
 
-  async function requireSession(id) {
+  async function requireSession(id, req) {
     if (!SESSION_ID_RE.test(id ?? '')) throw notFound('Upload session not found');
     const dir = sessionDir(id);
     const meta = await readMeta(dir);
     if (!meta) throw notFound('Upload session not found');
+    // Ownership: a spool belongs to the account that created it (or the
+    // legacy pool when owner_id is absent/null). Another account — or the
+    // legacy secret against a session-owned spool — gets the same 404 as
+    // a missing session, so ids cannot be probed or hijacked.
+    if ((meta.owner_id ?? null) !== ownerIdOf(req)) {
+      throw notFound('Upload session not found');
+    }
     return { dir, meta };
   }
 
@@ -160,7 +168,7 @@ export function createResumableUploadRouter({ uploadService, config, tempStorage
       await fs.mkdir(dir, { recursive: true });
       await fs.writeFile(
         metaPath(dir),
-        JSON.stringify({ size_bytes: sizeBytes, created_at: Date.now(), producer }),
+        JSON.stringify({ size_bytes: sizeBytes, created_at: Date.now(), producer, owner_id: ownerIdOf(req) }),
       );
       await fs.writeFile(spoolPath(dir), Buffer.alloc(0), { flag: 'wx' });
       await touch(dir);
@@ -174,7 +182,7 @@ export function createResumableUploadRouter({ uploadService, config, tempStorage
 
   router.get('/sessions/:id', async (req, res, next) => {
     try {
-      const { dir, meta } = await requireSession(req.params.id);
+      const { dir, meta } = await requireSession(req.params.id, req);
       res.json({
         upload_id: req.params.id,
         received_bytes: await spoolSize(dir),
@@ -209,7 +217,7 @@ export function createResumableUploadRouter({ uploadService, config, tempStorage
             field: 'content-range',
           });
         }
-        const { dir, meta } = await requireSession(id);
+        const { dir, meta } = await requireSession(id, req);
         if (total !== meta.size_bytes) {
           throw badRequest(`Chunk total ${total} does not match the declared size ${meta.size_bytes}`, {
             field: 'content-range',
@@ -250,7 +258,7 @@ export function createResumableUploadRouter({ uploadService, config, tempStorage
     const { id } = req.params;
     let dir;
     try {
-      ({ dir } = await requireSession(id));
+      ({ dir } = await requireSession(id, req));
       const meta = await readMeta(dir);
       const received = await spoolSize(dir);
 
@@ -307,6 +315,7 @@ export function createResumableUploadRouter({ uploadService, config, tempStorage
         file: { path: spoolPath(dir), size: received, originalname: 'payload.bin' },
         thumb,
         fields,
+        ownerId: meta.owner_id ?? ownerIdOf(req),
       });
       log.info('resumable upload completed', { id, bytes: received });
       await tempStorage.removeDir(dir);
@@ -323,7 +332,14 @@ export function createResumableUploadRouter({ uploadService, config, tempStorage
       const { id } = req.params;
       if (SESSION_ID_RE.test(id ?? '')) {
         await withSessionLock(id, async () => {
-          await tempStorage.removeDir(sessionDir(id));
+          // Only the owning account (or legacy pool for legacy spools) may
+          // drop a spool; a cross-account delete is a silent no-op 204 so
+          // nothing about the foreign session is confirmed or disturbed.
+          const dir = sessionDir(id);
+          const meta = await readMeta(dir);
+          if (!meta || (meta.owner_id ?? null) === ownerIdOf(req)) {
+            await tempStorage.removeDir(dir);
+          }
         });
         locks.delete(id);
       }

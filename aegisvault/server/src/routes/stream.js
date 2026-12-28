@@ -15,10 +15,11 @@
  */
 import { Router } from 'express';
 import { logger, errorContext } from '../lib/logger.js';
-import { HttpError, gone } from '../lib/errors.js';
+import { HttpError, gone, notFound } from '../lib/errors.js';
 import { contentRange, parseRangeHeader, unsatisfiedRange } from '../lib/range.js';
 import { normaliseMessageId } from '../lib/validation.js';
 import { ConcurrencyGate } from '../lib/async.js';
+import { ownerIdOf } from '../middleware/sessionAuth.js';
 
 const log = logger.child({ mod: 'stream' });
 
@@ -32,15 +33,24 @@ export function createStreamRouter({ store, gateway, config }) {
   /**
    * Looks up the metadata row for a Telegram message id so the response can
    * carry the plaintext mime type (needed by ExoPlayer) and the row id.
-   * A missing row is not an error: the blob can still be streamed.
+   *
+   * Ownership: resolution is scoped to the authenticated account. When the
+   * client addresses an item explicitly (item_id) and that item is not in
+   * the caller's scope, this is a 404 — indistinguishable from missing, so
+   * ids cannot be probed across accounts. The bare message-id path probes
+   * unscoped only to *refuse* a cross-account hit with the same 404; a
+   * message with no metadata row anywhere (an orphaned ciphertext blob
+   * whose row was lost) still streams, as before — possession of its
+   * message id plus a valid vault session remains required, and the bytes
+   * are E2E-encrypted ciphertext either way.
    */
-  const findItemByMessageId = async (messageId, { itemId, channelId } = {}) => {
+  const findItemByMessageId = async (messageId, { itemId, channelId } = {}, ownerId) => {
     // The client addresses each part by (item_id, channel_id, message_id):
     // Telegram ids repeat across channels, so an exact item/channel match
     // must win over a bare message-id scan. Legacy clients send neither and
     // keep the old behaviour.
     if (itemId && typeof store.getById === 'function') {
-      const byId = await store.getById(itemId).catch(() => null);
+      const byId = await store.getById(itemId, ownerId).catch(() => null);
       if (
         byId &&
         (Number(byId.tg_message_id) === messageId ||
@@ -48,9 +58,16 @@ export function createStreamRouter({ store, gateway, config }) {
       ) {
         return byId;
       }
+      throw notFound('Item not found');
     }
     if (typeof store.getByTelegramMessageId !== 'function') return null;
-    return store.getByTelegramMessageId(messageId, channelId);
+    const owned = await store.getByTelegramMessageId(messageId, channelId, ownerId);
+    if (owned) return owned;
+    const unscoped = await store
+      .getByTelegramMessageId(messageId, channelId)
+      .catch(() => null);
+    if (unscoped) throw notFound('Item not found');
+    return null;
   };
 
   async function handle(req, res) {
@@ -60,9 +77,12 @@ export function createStreamRouter({ store, gateway, config }) {
     const channelId = typeof req.query.channel_id === 'string' ? req.query.channel_id : undefined;
 
     let item = null;
+    // Ownership failures (404) propagate; genuine store errors degrade to
+    // the raw-message path above instead of failing the stream.
     try {
-      item = await findItemByMessageId(messageId, { itemId, channelId });
+      item = await findItemByMessageId(messageId, { itemId, channelId }, ownerIdOf(req));
     } catch (error) {
+      if (error instanceof HttpError) throw error;
       log.warn('metadata lookup failed, continuing with raw message id', errorContext(error));
     }
 
@@ -231,7 +251,7 @@ export function createStreamRouter({ store, gateway, config }) {
       const messageId = normaliseMessageId(req.params.messageId);
       const itemId = typeof req.query.item_id === 'string' ? req.query.item_id : undefined;
       const channelId = typeof req.query.channel_id === 'string' ? req.query.channel_id : undefined;
-      const item = await findItemByMessageId(messageId, { itemId, channelId }).catch(() => null);
+      const item = await findItemByMessageId(messageId, { itemId, channelId }, ownerIdOf(req)).catch(() => null);
       const channelRef =
         item && typeof gateway.channelForItem === 'function'
           ? gateway.channelForItem(item.channel_id)

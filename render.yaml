@@ -80,6 +80,34 @@ services:
       - key: AUTH_REQUIRED
         value: "false"
 
+      # ---- Private five-user deployment -----------------------------------
+      # Invite-only admission: new accounts need a single-use invitation
+      # code (minted via POST /auth/invites with the admin token below).
+      # Keep false until the owner is ready to redeem codes; existing
+      # accounts are unaffected either way. MAX_ACCOUNTS caps total rows
+      # in vault_accounts (pending-deletion rows keep their slot until
+      # cleanup finishes). CLAIM_UNOWNED_ON_FIRST_ACCOUNT=false keeps the
+      # legacy unowned item pool unclaimed until the owner backfill is
+      # verified. DELETION_RECENT_AUTH_SEC bounds how fresh the Firebase
+      # reauthentication must be to start account deletion.
+      - key: INVITE_ONLY
+        value: "false"
+      - key: MAX_ACCOUNTS
+        value: "5"
+      - key: CLAIM_UNOWNED_ON_FIRST_ACCOUNT
+        value: "false"
+      - key: DELETION_RECENT_AUTH_SEC
+        value: "600"
+      # Guards the invite admin endpoints. Secret: set in the dashboard.
+      - key: INVITE_ADMIN_TOKEN
+        sync: false
+      # Optional Firebase Admin service-account JSON. When set, the server
+      # deletes the Firebase user itself during account deletion; when
+      # blank, the job parks at vault-deleted and the Android client
+      # deletes its own Firebase user, then finalizes. Secret: dashboard.
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+
       # ---- Tuning (safe to commit) ---------------------------------------
       - key: NODE_VERSION
         value: "22"

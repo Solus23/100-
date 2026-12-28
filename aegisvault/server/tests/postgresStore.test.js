@@ -190,8 +190,8 @@ describe('create', () => {
     assert.ok(insert, 'expected an INSERT');
     // id + encrypted_name, category, folder_id, tags, mime_type, size_bytes,
     // iv_hex, thumb_iv_hex, tg_message_id, thumb_message_id, channel_id,
-    // content_sha256, part_index, total_parts
-    assert.equal(insert.values.length, 15, 'id + 14 payload columns');
+    // content_sha256, part_index, total_parts, owner_id
+    assert.equal(insert.values.length, 16, 'id + 15 payload columns');
     assert.equal(insert.values[0], '11111111-1111-1111-1111-111111111111');
     assert.deepEqual(insert.values[4], ['chill'], 'tags must bind as a JS array for text[]');
     // Placeholder count must equal the value count, or pg throws at runtime.
@@ -200,7 +200,7 @@ describe('create', () => {
     assert.equal(created.tg_message_id, 501);
 
     // The added columns must be part of the INSERT, not silently dropped.
-    for (const column of ['channel_id', 'content_sha256', 'part_index', 'total_parts']) {
+    for (const column of ['channel_id', 'content_sha256', 'part_index', 'total_parts', 'owner_id']) {
       assert.ok(insert.sql.includes(column), `expected ${column} in the INSERT`);
     }
   });
@@ -246,7 +246,7 @@ describe('create', () => {
 
     const insert = pool.calls.find((call) => call.sql.startsWith('INSERT'));
     assert.ok(!insert.sql.includes('(id,'), 'id must be left to gen_random_uuid()');
-    assert.equal(insert.values.length, 14);
+    assert.equal(insert.values.length, 15);
   });
 
   test('a duplicate Telegram message returns the existing row instead of throwing', async () => {

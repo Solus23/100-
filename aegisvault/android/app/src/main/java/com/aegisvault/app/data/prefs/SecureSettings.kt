@@ -104,23 +104,12 @@ class SecureSettings(context: Context) {
         /** User accent override (packed ARGB); 0 = follow the theme palette. */
         val accentColorArgb: Int = 0,
         /**
-         * App Lock verifier record ("v1:iterations:salt:hash", PBKDF2).
-         * Empty means App Lock is not set up. This guards app entry only;
-         * it never wraps or derives the vault master key.
+         * Vault auto-lock grace in seconds (-1 = never auto-lock; 0 = lock
+         * the moment the app leaves the foreground). This is the SINGLE
+         * timeout for vault security, migrated from the removed App Lock
+         * setting so an existing choice carries over unchanged.
          */
-        val appLockPinRecord: String = "",
-        /** Whether fingerprint unlock is offered at the App Lock gate. */
-        val appLockBiometricFingerprint: Boolean = false,
-        /** Whether strong face unlock is offered at the App Lock gate. */
-        val appLockBiometricFace: Boolean = false,
-        /** Auto-lock grace in seconds (-1 = never). Default 30 keeps prior behaviour. */
-        val appLockTimeoutSeconds: Int = 30,
-        /** The one-time App Lock invitation has been displayed. */
-        val appLockInviteShown: Boolean = false,
-        /** Consecutive failed App Lock PIN attempts (rate-limit input). */
-        val appLockFailCount: Int = 0,
-        /** Epoch ms before which App Lock PIN entry is locked out. */
-        val appLockLockedUntilMs: Long = 0L,
+        val vaultAutoLockTimeoutSeconds: Int = 30,
     ) {
         val isConfigured: Boolean
             // The factory placeholder is not a server: counting it as configured sent
@@ -129,9 +118,6 @@ class SecureSettings(context: Context) {
                 baseUrl.startsWith("http") &&
                 !baseUrl.contains("your-service.onrender.com", ignoreCase = true)
 
-        /** True once the user has set up a separate App Lock PIN. */
-        val appLockConfigured: Boolean
-            get() = appLockPinRecord.isNotBlank()
     }
 
     private val prefs: SharedPreferences = runCatching {
@@ -159,6 +145,27 @@ class SecureSettings(context: Context) {
         // manual preview toggle) to the new always-on default and persist
         // it, so cold starts never flip-flop.
         if (!_state.value.liquidAuthPreview) setLiquidAuthPreview(true)
+        // One-time migration away from the removed separate App Lock gate:
+        // carry its timeout into the unified vault auto-lock setting (read()
+        // above already fell back to the old key), then delete every App
+        // Lock remnant so no second PIN record survives on disk. The vault
+        // master key, its PIN wrap and Firebase sessions are untouched.
+        runCatching {
+            prefs.edit()
+                .remove(KEY_APP_LOCK_PIN_RECORD)
+                .remove(KEY_APP_LOCK_BIO_FINGERPRINT)
+                .remove(KEY_APP_LOCK_BIO_FACE)
+                .remove(KEY_APP_LOCK_INVITE_SHOWN)
+                .remove(KEY_APP_LOCK_FAIL_COUNT)
+                .remove(KEY_APP_LOCK_LOCKED_UNTIL)
+                .apply()
+            if (!prefs.contains(KEY_VAULT_AUTO_LOCK_TIMEOUT)) {
+                prefs.edit()
+                    .putInt(KEY_VAULT_AUTO_LOCK_TIMEOUT, _state.value.vaultAutoLockTimeoutSeconds)
+                    .apply()
+            }
+            prefs.edit().remove(KEY_APP_LOCK_TIMEOUT).apply()
+        }
     }
 
     private fun read(): State = State(
@@ -197,13 +204,10 @@ class SecureSettings(context: Context) {
         introCompleted = prefs.getBoolean(KEY_INTRO_COMPLETED, false),
         analyticsRange = prefs.getString(KEY_ANALYTICS_RANGE, "WEEK") ?: "WEEK",
         accentColorArgb = prefs.getInt(KEY_ACCENT_COLOR, 0),
-        appLockPinRecord = prefs.getString(KEY_APP_LOCK_PIN_RECORD, "") ?: "",
-        appLockBiometricFingerprint = prefs.getBoolean(KEY_APP_LOCK_BIO_FINGERPRINT, false),
-        appLockBiometricFace = prefs.getBoolean(KEY_APP_LOCK_BIO_FACE, false),
-        appLockTimeoutSeconds = prefs.getInt(KEY_APP_LOCK_TIMEOUT, 30),
-        appLockInviteShown = prefs.getBoolean(KEY_APP_LOCK_INVITE_SHOWN, false),
-        appLockFailCount = prefs.getInt(KEY_APP_LOCK_FAIL_COUNT, 0),
-        appLockLockedUntilMs = prefs.getLong(KEY_APP_LOCK_LOCKED_UNTIL, 0L),
+        vaultAutoLockTimeoutSeconds = prefs.getInt(
+            KEY_VAULT_AUTO_LOCK_TIMEOUT,
+            prefs.getInt(KEY_APP_LOCK_TIMEOUT, 30),
+        ),
     )
 
     val baseUrl: String get() = _state.value.baseUrl
@@ -222,10 +226,7 @@ class SecureSettings(context: Context) {
     val introCompleted: Boolean get() = _state.value.introCompleted
     val analyticsRange: String get() = _state.value.analyticsRange
     val accentColorArgb: Int get() = _state.value.accentColorArgb
-    val appLockBiometricFingerprint: Boolean get() = _state.value.appLockBiometricFingerprint
-    val appLockBiometricFace: Boolean get() = _state.value.appLockBiometricFace
-    val appLockTimeoutSeconds: Int get() = _state.value.appLockTimeoutSeconds
-    val appLockInviteShown: Boolean get() = _state.value.appLockInviteShown
+    val vaultAutoLockTimeoutSeconds: Int get() = _state.value.vaultAutoLockTimeoutSeconds
     val cacheLimitBytes: Long get() = _state.value.cacheLimitBytes
     val wifiOnlyTransfers: Boolean get() = _state.value.wifiOnlyTransfers
     val videoQualityWifi: String get() = _state.value.videoQualityWifi
@@ -325,66 +326,13 @@ class SecureSettings(context: Context) {
         _state.value = _state.value.copy(analyticsRange = clean)
     }
 
-    // --- App Lock (separate optional entry gate; never touches vault keys) ---
+    // --- Vault auto-lock (unified vault security; the old separate
+    // App Lock gate and its settings were removed — see the migration in
+    // init(), which carries the timeout value over and deletes the rest) ---
 
-    fun setAppLockPinRecord(record: String) {
-        prefs.edit().putString(KEY_APP_LOCK_PIN_RECORD, record).apply()
-        _state.value = _state.value.copy(appLockPinRecord = record)
-    }
-
-    fun setAppLockBiometrics(fingerprint: Boolean, face: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_APP_LOCK_BIO_FINGERPRINT, fingerprint)
-            .putBoolean(KEY_APP_LOCK_BIO_FACE, face)
-            .apply()
-        _state.value = _state.value.copy(
-            appLockBiometricFingerprint = fingerprint,
-            appLockBiometricFace = face,
-        )
-    }
-
-    fun setAppLockTimeoutSeconds(seconds: Int) {
-        prefs.edit().putInt(KEY_APP_LOCK_TIMEOUT, seconds).apply()
-        _state.value = _state.value.copy(appLockTimeoutSeconds = seconds)
-    }
-
-    fun setAppLockInviteShown() {
-        prefs.edit().putBoolean(KEY_APP_LOCK_INVITE_SHOWN, true).apply()
-        _state.value = _state.value.copy(appLockInviteShown = true)
-    }
-
-    fun setAppLockFailureState(failCount: Int, lockedUntilMs: Long) {
-        prefs.edit()
-            .putInt(KEY_APP_LOCK_FAIL_COUNT, failCount)
-            .putLong(KEY_APP_LOCK_LOCKED_UNTIL, lockedUntilMs)
-            .apply()
-        _state.value = _state.value.copy(
-            appLockFailCount = failCount,
-            appLockLockedUntilMs = lockedUntilMs,
-        )
-    }
-
-    /**
-     * Removes App Lock entirely (record + biometric offers + counters).
-     * The auto-lock timeout and the invite-shown flag are kept: removing
-     * the gate is a policy choice, not a reason to re-nag or to change
-     * how quickly the vault locks in the background.
-     */
-    fun clearAppLock() {
-        prefs.edit()
-            .remove(KEY_APP_LOCK_PIN_RECORD)
-            .putBoolean(KEY_APP_LOCK_BIO_FINGERPRINT, false)
-            .putBoolean(KEY_APP_LOCK_BIO_FACE, false)
-            .putInt(KEY_APP_LOCK_FAIL_COUNT, 0)
-            .putLong(KEY_APP_LOCK_LOCKED_UNTIL, 0L)
-            .apply()
-        _state.value = _state.value.copy(
-            appLockPinRecord = "",
-            appLockBiometricFingerprint = false,
-            appLockBiometricFace = false,
-            appLockFailCount = 0,
-            appLockLockedUntilMs = 0L,
-        )
+    fun setVaultAutoLockTimeoutSeconds(seconds: Int) {
+        prefs.edit().putInt(KEY_VAULT_AUTO_LOCK_TIMEOUT, seconds).apply()
+        _state.value = _state.value.copy(vaultAutoLockTimeoutSeconds = seconds)
     }
 
     /** Generic string slots for the auth layer (mock accounts, sessions). */
@@ -736,6 +684,7 @@ class SecureSettings(context: Context) {
         private const val KEY_APP_LOCK_PIN_RECORD = "app_lock_pin_record_v1"
         private const val KEY_APP_LOCK_BIO_FINGERPRINT = "app_lock_bio_fingerprint_v1"
         private const val KEY_APP_LOCK_BIO_FACE = "app_lock_bio_face_v1"
+        private const val KEY_VAULT_AUTO_LOCK_TIMEOUT = "vault_auto_lock_timeout_v1"
         private const val KEY_APP_LOCK_TIMEOUT = "app_lock_timeout_v1"
         private const val KEY_APP_LOCK_INVITE_SHOWN = "app_lock_invite_shown_v1"
         private const val KEY_APP_LOCK_FAIL_COUNT = "app_lock_fail_count_v1"

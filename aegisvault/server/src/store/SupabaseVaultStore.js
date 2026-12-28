@@ -8,6 +8,22 @@ import { HttpError, notFound, upstream } from '../lib/errors.js';
 const log = logger.child({ mod: 'supabase' });
 const TABLE = 'vault_items';
 
+/**
+ * Ownership scope for PostgREST queries (mirrors the other stores):
+ * undefined = unscoped (internal), null = legacy pool (`owner_id IS NULL`),
+ * string = that account's rows.
+ */
+function applyOwner(query, ownerId) {
+  if (ownerId === undefined) return query;
+  if (ownerId === null) return query.is('owner_id', null);
+  return query.eq('owner_id', ownerId);
+}
+
+function ownerMatchesRow(row, ownerId) {
+  if (ownerId === undefined) return true;
+  return (row?.owner_id ?? null) === ownerId;
+}
+
 export class SupabaseVaultStore {
   /**
    * @param {import('@supabase/supabase-js').SupabaseClient} client
@@ -37,11 +53,14 @@ export class SupabaseVaultStore {
     return upstream(`Supabase ${action} failed: ${message}`);
   }
 
-  async list({ category, folderId, tag, limit, offset, trashed = false } = {}) {
-    let query = this.client
-      .from(TABLE)
-      .select('*')
-      .eq('is_trashed', Boolean(trashed))
+  async list({ category, folderId, tag, limit, offset, trashed = false, ownerId } = {}) {
+    let query = applyOwner(
+      this.client
+        .from(TABLE)
+        .select('*')
+        .eq('is_trashed', Boolean(trashed)),
+      ownerId,
+    )
       .order('created_at', { ascending: false })
       .order('id', { ascending: false });
     if (category) query = query.eq('category', category);
@@ -57,33 +76,42 @@ export class SupabaseVaultStore {
     return data ?? [];
   }
 
-  async getById(id) {
-    const { data, error } = await this.client.from(TABLE).select('*').eq('id', id).maybeSingle();
+  async getById(id, ownerId) {
+    const { data, error } = await applyOwner(
+      this.client.from(TABLE).select('*').eq('id', id),
+      ownerId,
+    ).maybeSingle();
     if (error) throw this.translate(error, 'getById');
     return data ?? null;
   }
 
-  async getByTelegramMessageId(messageId, channelId) {
+  async getByTelegramMessageId(messageId, channelId, ownerId) {
     const numeric = Number(messageId);
     if (!Number.isSafeInteger(numeric)) return null;
     // Message ids repeat across channels: prefer an exact channel match and
     // fall back to any row only when the uploads predate channel recording.
     if (channelId) {
-      const scoped = await this.client
-        .from(TABLE)
-        .select('*')
-        .or(`tg_message_id.eq.${numeric},thumb_message_id.eq.${numeric}`)
-        .eq('channel_id', channelId)
+      const scoped = await applyOwner(
+        this.client
+          .from(TABLE)
+          .select('*')
+          .or(`tg_message_id.eq.${numeric},thumb_message_id.eq.${numeric}`)
+          .eq('channel_id', channelId),
+        ownerId,
+      )
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle();
       if (scoped.error) throw this.translate(scoped.error, 'getByTelegramMessageId');
       if (scoped.data) return scoped.data;
     }
-    const { data, error } = await this.client
-      .from(TABLE)
-      .select('*')
-      .or(`tg_message_id.eq.${numeric},thumb_message_id.eq.${numeric}`)
+    const { data, error } = await applyOwner(
+      this.client
+        .from(TABLE)
+        .select('*')
+        .or(`tg_message_id.eq.${numeric},thumb_message_id.eq.${numeric}`),
+      ownerId,
+    )
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -119,10 +147,13 @@ export class SupabaseVaultStore {
     // already covers rows with a null channel_id.
     if (input.channel_id != null) payload.channel_id = input.channel_id;
     if (input.content_sha256 != null) payload.content_sha256 = input.content_sha256;
+    // owner_id likewise: present on every table created by current
+    // schema.sql, stripped by the legacy retry below when missing.
+    payload.owner_id = input.owner_id ?? null;
     if (input.id) payload.id = input.id;
     let { data, error } = await this.client.from(TABLE).insert(payload).select('*').single();
-    if (error && ('channel_id' in payload || 'content_sha256' in payload)) {
-      const { channel_id: _c, content_sha256: _s, ...legacyPayload } = payload;
+    if (error && ('channel_id' in payload || 'content_sha256' in payload || 'owner_id' in payload)) {
+      const { channel_id: _c, content_sha256: _s, owner_id: _o, ...legacyPayload } = payload;
       const retry = await this.client.from(TABLE).insert(legacyPayload).select('*').single();
       if (!retry.error) {
         log.warn('vault_items predates channel/content columns; inserted without them', {
@@ -138,27 +169,32 @@ export class SupabaseVaultStore {
     return data;
   }
 
-  async setTrashed(id, trashed) {
-    const { data, error } = await this.client
-      .from(TABLE)
-      .update({ is_trashed: Boolean(trashed), updated_at: new Date().toISOString() })
-      .eq('id', id)
+  async setTrashed(id, trashed, ownerId) {
+    const { data, error } = await applyOwner(
+      this.client
+        .from(TABLE)
+        .update({ is_trashed: Boolean(trashed), updated_at: new Date().toISOString() })
+        .eq('id', id),
+      ownerId,
+    )
       .select('*')
       .maybeSingle();
     if (error) throw this.translate(error, 'setTrashed');
     return data ?? null;
   }
 
-  async listExpiredTrash(olderThanDays = 30) {
+  async listExpiredTrash(olderThanDays = 30, ownerId) {
     const cutoff = new Date(
       Date.now() - Math.max(0, Math.floor(olderThanDays)) * 86_400_000,
     ).toISOString();
-    const { data, error } = await this.client
-      .from(TABLE)
-      .select('*')
-      .eq('is_trashed', true)
-      .lt('updated_at', cutoff)
-      .order('updated_at', { ascending: true });
+    const { data, error } = await applyOwner(
+      this.client
+        .from(TABLE)
+        .select('*')
+        .eq('is_trashed', true)
+        .lt('updated_at', cutoff),
+      ownerId,
+    ).order('updated_at', { ascending: true });
     if (error) throw this.translate(error, 'listExpiredTrash');
     return data ?? [];
   }
@@ -168,17 +204,17 @@ export class SupabaseVaultStore {
    * `vault_tombstones`; a deployment without that table still returns item
    * changes (deletions then rely on reconcile), never an error.
    */
-  async listChanges({ afterUpdatedAt = null, afterId = '', limit = 500 } = {}) {
+  async listChanges({ afterUpdatedAt = null, afterId = '', limit = 500, ownerId } = {}) {
     const afterIso = afterUpdatedAt ?? '1970-01-01T00:00:00.000Z';
     const cursorId = afterId ?? '';
     const orFilter =
       cursorId === ''
         ? `updated_at.gte.${afterIso}`
         : `updated_at.gt.${afterIso},and(updated_at.eq.${afterIso},id.gt.${cursorId})`;
-    const itemsQuery = this.client
-      .from(TABLE)
-      .select('*')
-      .or(orFilter)
+    const itemsQuery = applyOwner(
+      this.client.from(TABLE).select('*').or(orFilter),
+      ownerId,
+    )
       .order('updated_at', { ascending: true })
       .order('id', { ascending: true })
       .limit(limit);
@@ -194,10 +230,10 @@ export class SupabaseVaultStore {
       cursorId === ''
         ? `deleted_at.gte.${afterIso}`
         : `deleted_at.gt.${afterIso},and(deleted_at.eq.${afterIso},id.gt.${cursorId})`;
-    const { data: tombs, error: tombError } = await this.client
-      .from('vault_tombstones')
-      .select('id, deleted_at')
-      .or(tombOr)
+    const { data: tombs, error: tombError } = await applyOwner(
+      this.client.from('vault_tombstones').select('id, deleted_at, owner_id').or(tombOr),
+      ownerId,
+    )
       .order('deleted_at', { ascending: true })
       .order('id', { ascending: true })
       .limit(limit);
@@ -217,11 +253,14 @@ export class SupabaseVaultStore {
     return entries.slice(0, limit);
   }
 
-  async update(id, patch) {
-    const { data, error } = await this.client
-      .from(TABLE)
-      .update({ ...patch, updated_at: new Date().toISOString() })
-      .eq('id', id)
+  async update(id, patch, ownerId) {
+    const { data, error } = await applyOwner(
+      this.client
+        .from(TABLE)
+        .update({ ...patch, updated_at: new Date().toISOString() })
+        .eq('id', id),
+      ownerId,
+    )
       .select('*')
       .maybeSingle();
     if (error) throw this.translate(error, 'update');
@@ -229,11 +268,11 @@ export class SupabaseVaultStore {
     return data;
   }
 
-  async remove(id) {
-    const { data, error } = await this.client
-      .from(TABLE)
-      .delete()
-      .eq('id', id)
+  async remove(id, ownerId) {
+    const { data, error } = await applyOwner(
+      this.client.from(TABLE).delete().eq('id', id),
+      ownerId,
+    )
       .select('*')
       .maybeSingle();
     if (error) throw this.translate(error, 'delete');
@@ -242,7 +281,7 @@ export class SupabaseVaultStore {
       // (the row is already gone); the change feed degrades to reconcile.
       const { error: tombError } = await this.client
         .from('vault_tombstones')
-        .upsert({ id, deleted_at: new Date().toISOString() });
+        .upsert({ id, deleted_at: new Date().toISOString(), owner_id: data.owner_id ?? null });
       if (tombError) {
         log.warn('could not record tombstone', { id, code: tombError.code });
       }
@@ -250,18 +289,20 @@ export class SupabaseVaultStore {
     return data ?? null;
   }
 
-  async stats() {
+  async stats(ownerId) {
     // Canonical shape (see PostgresVaultStore.stats): live rows only,
     // trashed counted separately, `bytes` aliases totalBytes. Pre-migration
     // tables have no is_trashed column; retry without it (all rows live).
+    // Ownership filtering happens client-side so pre-owner_id tables (where
+    // every row is legacy by definition) keep working.
     let { data, error } = await this.client
       .from(TABLE)
-      .select('category, size_bytes, is_trashed');
+      .select('category, size_bytes, is_trashed, owner_id');
     if (error) {
       ({ data, error } = await this.client.from(TABLE).select('category, size_bytes'));
     }
     if (error) throw this.translate(error, 'stats');
-    const rows = data ?? [];
+    const rows = (data ?? []).filter((row) => ownerMatchesRow(row, ownerId));
     const live = rows.filter((row) => !row.is_trashed);
     const byCategory = {};
     let totalBytes = 0;
@@ -276,5 +317,28 @@ export class SupabaseVaultStore {
       byCategory,
       trashed: rows.length - live.length,
     };
+  }
+
+  /** Assigns every still-unowned (legacy-pool) row to `accountId`. */
+  async claimUnownedItems(accountId) {
+    const { data, error } = await this.client
+      .from(TABLE)
+      .update({ owner_id: accountId })
+      .is('owner_id', null)
+      .select('id');
+    if (error) throw this.translate(error, 'claimUnownedItems');
+    return (data ?? []).length;
+  }
+
+  /** Every row owned by `ownerId`, trashed or not (deletion worker). */
+  async listAllByOwner(ownerId) {
+    const { data, error } = await this.client
+      .from(TABLE)
+      .select('*')
+      .eq('owner_id', ownerId)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true });
+    if (error) throw this.translate(error, 'listAllByOwner');
+    return data ?? [];
   }
 }
