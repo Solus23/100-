@@ -1670,7 +1670,6 @@ private fun PersonalizationCard(
 // ---------------------------------------------------------------------------
 
 @Composable
-@Composable
 private fun DeleteAccountDialog(
     state: ProfileViewModel.UiState,
     hasPasswordProvider: Boolean,
@@ -1738,6 +1737,7 @@ private fun DeleteAccountDialog(
     )
 }
 
+@Composable
 private fun ConfirmDialog(
     title: String,
     body: String,
