@@ -264,7 +264,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setBiometric(enabled: Boolean) {
         settings.setBiometricUnlock(enabled)
-        if (!enabled) container.keyStore.clearBiometricKey()
+        if (!enabled) container.keyStore.clearBiometricWrapped()
         _state.value = _state.value.copy(biometric = enabled)
     }
 

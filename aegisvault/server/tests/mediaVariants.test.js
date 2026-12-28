@@ -125,7 +125,11 @@ describe('media variants routes', () => {
       const manifest = await call(baseUrl, `/media/${UUID_A}/manifest`, { auth });
       assert.equal(manifest.status, 200);
       assert.equal(manifest.json.original.label, 'Original');
-      assert.equal(manifest.json.original.streamPath, '/stream/42');
+      // Item-addressed stream path so the stream route enforces ownership.
+      assert.equal(
+        manifest.json.original.streamPath,
+        `/stream/42?item_id=${UUID_A}&channel_id=-1001234567890`,
+      );
       assert.equal(manifest.json.variants.length, 1);
       assert.equal(manifest.json.variants[0].storageRef, UUID_B);
     } finally {

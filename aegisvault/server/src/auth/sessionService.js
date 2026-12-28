@@ -25,7 +25,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { hashToken } from '../store/AccountStore.js';
-import { unauthorized, forbidden, HttpError } from '../lib/errors.js';
+import { unauthorized, forbidden, badRequest, HttpError } from '../lib/errors.js';
 import { IdTokenError } from './idTokenVerifier.js';
 import { logger } from '../lib/logger.js';
 
@@ -58,10 +58,32 @@ function publicAccount(account) {
  * @param {number} [deps.refreshReuseGraceSec] post-rotation reuse grace
  * @param {() => number} [deps.now]
  */
-export function createSessionService({ verifier, store, accessTtlSec = 3600, refreshTtlSec = 2592000, refreshReuseGraceSec = 60, now = Date.now }) {
+export function createSessionService({ verifier, store, accessTtlSec = 3600, refreshTtlSec = 2592000, refreshReuseGraceSec = 60, now = Date.now, inviteOnly = false, maxAccounts = 5, approvedEmails = [], claimUnownedOnFirstAccount = false, onFirstAccountClaim = null, deletionRecentAuthSec = 600, onDeletionRequested = null }) {
   const accessMs = accessTtlSec * 1000;
   const refreshMs = refreshTtlSec * 1000;
   const reuseGraceMs = Math.max(0, refreshReuseGraceSec) * 1000;
+  const approvedEmailSet = new Set(
+    approvedEmails.map((email) => String(email).trim().toLowerCase()).filter(Boolean),
+  );
+
+  // Admission serialization. The new-account sequence — account lookup,
+  // invite validation, slot count, invite consume, account creation —
+  // must be atomic across concurrent exchanges: without it, two racers
+  // can both observe "cap-1 of cap" (their COUNTs snapshot the same
+  // pre-admission state) and both create accounts, bypassing the cap,
+  // and both can claim firstAccount. The bridge runs as a single
+  // instance, so an in-process promise chain is sufficient here; the
+  // stores' invite CAS additionally guarantees one code can never mint
+  // two accounts even across processes.
+  let admissionChain = Promise.resolve();
+  function withAdmissionLock(task) {
+    const run = admissionChain.then(task, task);
+    admissionChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   function tokenPair(accessExpiresAtMs, refreshExpiresAtMs) {
     const accessToken = newToken();
@@ -76,7 +98,7 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
     };
   }
 
-  async function exchangeIdToken(idToken, { deviceLabel } = {}) {
+  async function exchangeIdToken(idToken, { deviceLabel, inviteCode } = {}) {
     if (!verifier) {
       const error = new Error('Firebase auth is not configured on this bridge');
       error.code = 'AUTH_NOT_CONFIGURED';
@@ -116,12 +138,66 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
         code: 'EMAIL_NOT_VERIFIED',
       });
     }
+    // Private-deployment admission control. Existing accounts (keyed by
+    // verified UID) always pass — the cap and invitation rules apply only
+    // to NEW accounts, and they are enforced here, server-side, never by
+    // trusting the client: an allowlisted verified email, or a single-use
+    // invitation code whose hash matches an unconsumed invite. The code is
+    // consumed (CAS) only after both checks pass and before the account
+    // row is created, so one code can never mint two accounts.
+    const { account, existingAccount, firstAccount } = await withAdmissionLock(async () => {
+    const existing = await store.getAccountByFirebaseUid(claims.uid);
+    let first = false;
+    if (!existing) {
+      if (inviteOnly) {
+        const email = typeof claims.email === 'string' ? claims.email.toLowerCase() : null;
+        const allowlisted = email !== null && approvedEmailSet.has(email);
+        let inviteToConsumeId = null;
+        if (!allowlisted) {
+          if (typeof inviteCode !== 'string' || !inviteCode) {
+            throw forbidden('This vault is invite-only. Ask for an invitation code.', {
+              code: 'INVITE_REQUIRED',
+            });
+          }
+          const invite = await store.findInviteByHash(hashToken(inviteCode));
+          if (
+            !invite ||
+            invite.usedAt ||
+            invite.revokedAt ||
+            (invite.expiresAt && Date.parse(invite.expiresAt) <= now())
+          ) {
+            throw forbidden('This invitation code is invalid or has expired.', {
+              code: 'INVITE_INVALID',
+            });
+          }
+          inviteToConsumeId = invite.id;
+        }
+        const activeCount = await store.countActiveAccounts();
+        if (activeCount >= maxAccounts) {
+          throw forbidden('This private vault already has its maximum number of accounts.', {
+            code: 'ACCOUNT_LIMIT_REACHED',
+          });
+        }
+        first = activeCount === 0;
+        if (inviteToConsumeId) {
+          const consumed = await store.consumeInvite(inviteToConsumeId, claims.uid);
+          if (!consumed) {
+            throw forbidden('This invitation code is invalid or has expired.', {
+              code: 'INVITE_INVALID',
+            });
+          }
+        }
+      } else {
+        first = (await store.countActiveAccounts()) === 0;
+      }
+    }
+
     // The identity is verified at this point, so a store failure is a
     // database problem (503 DB_UNAVAILABLE, retryable), never a sign-in
     // rejection: the client's identity was fine.
-    let account;
+    let created;
     try {
-      account = await store.upsertAccountByFirebaseUid({
+      created = await store.upsertAccountByFirebaseUid({
         firebaseUid: claims.uid,
         email: claims.email,
         emailVerified: claims.emailVerified,
@@ -130,6 +206,11 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
     } catch (error) {
       log.error('account upsert failed during exchange', { message: error?.message });
       throw new HttpError(503, 'Account database is unavailable', { code: 'DB_UNAVAILABLE' });
+    }
+    return { account: created, existingAccount: existing, firstAccount: first };
+    });
+    if (account.status === 'pending-deletion') {
+      throw forbidden('This account is being deleted', { code: 'ACCOUNT_PENDING_DELETION' });
     }
     if (account.status !== 'active') {
       throw forbidden('This account is disabled', { code: 'ACCOUNT_DISABLED' });
@@ -148,6 +229,15 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
     } catch (error) {
       log.error('session creation failed during exchange', { message: error?.message });
       throw new HttpError(503, 'Account database is unavailable', { code: 'DB_UNAVAILABLE' });
+    }
+    // First-ever account on a deployment whose data predates ownership:
+    // claim the unowned legacy pool for it (items + key backup + marker),
+    // best-effort — a claim failure must not block sign-in, and it is
+    // logged loudly for the owner to finish by hand.
+    if (!existingAccount && firstAccount && claimUnownedOnFirstAccount && onFirstAccountClaim) {
+      await onFirstAccountClaim(account.id).catch((error) => {
+        log.error('legacy pool claim failed for first account', { message: error?.message });
+      });
     }
     return {
       account: publicAccount(account),
@@ -204,6 +294,11 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
         throw unauthorized('Refresh token expired');
       }
       const account = await store.getAccountById(session.accountId);
+      if (account?.status === 'pending-deletion') {
+        // No rotation while deletion runs — but also no theft revocation:
+        // the polling session stays usable for its deletion-status reads.
+        throw unauthorized('Account deletion in progress');
+      }
       if (!account || account.status !== 'active') {
         await store.revokeAllSessions(session.accountId).catch(() => {});
         throw unauthorized('Session revoked');
@@ -241,7 +336,10 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
     if (!session || session.revokedAt) return null;
     if (Date.parse(session.accessExpiresAt) <= now()) return null;
     const account = await store.getAccountById(session.accountId);
-    if (!account || account.status !== 'active') return null;
+    // A pending-deletion account keeps exactly one capability: polling its
+    // own deletion status over /auth/*. Vault routes reject it in the
+    // vault-auth middleware, and refresh/minting stay blocked below.
+    if (!account || (account.status !== 'active' && account.status !== 'pending-deletion')) return null;
     return { account, session };
   }
 
@@ -290,6 +388,127 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
     return store.revokeOtherSessions(accountId, currentSessionId);
   }
 
+  // ---- permanent account deletion ----------------------------------------
+  //
+  // The destructive work itself lives in services/accountDeletion.js (the
+  // worker owns Telegram cleanup and retries). This service only gates
+  // entry: typed DELETE confirmation + a FRESH Firebase authentication
+  // (auth_time within deletionRecentAuthSec) for the same UID. On success
+  // the account flips to 'pending-deletion' (vault middleware then 403s
+  // every vault route), sibling sessions are revoked, and the worker is
+  // kicked. Re-requesting is idempotent: the active job is returned.
+
+  function publicDeletionJob(job) {
+    if (!job) return null;
+    return {
+      id: job.id,
+      status: job.status,
+      step: job.step ?? null,
+      attempts: job.attempts ?? 0,
+      lastError: job.lastError ?? null,
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+      completedAt: job.completedAt ?? null,
+    };
+  }
+
+  async function beginDeletion(account, currentSessionId, { confirm, idToken } = {}) {
+    const existing = await store.getActiveDeletionJob(account.id);
+    if (existing) return publicDeletionJob(existing);
+    if (account.status === 'pending-deletion') {
+      // Status flipped but no job row (crash between writes): recreate it.
+      const job = await store.createDeletionJob({
+        accountId: account.id,
+        firebaseUid: account.firebaseUid,
+      });
+      onDeletionRequested?.(job)?.catch?.(() => {});
+      return publicDeletionJob(job);
+    }
+    if (account.status !== 'active') {
+      throw forbidden('This account is disabled', { code: 'ACCOUNT_DISABLED' });
+    }
+    if (confirm !== 'DELETE') {
+      throw badRequest('Type DELETE to confirm account deletion', {
+        code: 'DELETE_CONFIRM_REQUIRED',
+      });
+    }
+    if (!verifier) {
+      throw new HttpError(501, 'Firebase auth is not configured on this bridge', {
+        code: 'AUTH_NOT_CONFIGURED',
+      });
+    }
+    if (typeof idToken !== 'string' || !idToken) {
+      throw unauthorized('Please sign in again to confirm deletion', { code: 'REAUTH_REQUIRED' });
+    }
+    let claims;
+    try {
+      claims = await verifier.verifyIdToken(idToken);
+    } catch (error) {
+      if (error instanceof IdTokenError) {
+        if (error.code === 'CERTS_UNAVAILABLE') {
+          throw new HttpError(503, 'Sign-in verification is temporarily unavailable', {
+            code: 'AUTH_CERTS_UNAVAILABLE',
+          });
+        }
+        throw unauthorized('Invalid or expired sign-in token', { code: error.code });
+      }
+      throw error;
+    }
+    if (claims.uid !== account.firebaseUid) {
+      throw unauthorized('Please sign in again to confirm deletion', { code: 'REAUTH_REQUIRED' });
+    }
+    const freshForMs = deletionRecentAuthSec * 1000;
+    if (
+      typeof claims.authTimeMs !== 'number' ||
+      !Number.isFinite(claims.authTimeMs) ||
+      now() - claims.authTimeMs > freshForMs
+    ) {
+      throw unauthorized('Please sign in again to confirm deletion', { code: 'REAUTH_REQUIRED' });
+    }
+    const job = await store.createDeletionJob({
+      accountId: account.id,
+      firebaseUid: account.firebaseUid,
+    });
+    await store.setAccountStatus(account.id, 'pending-deletion');
+    // Every other device loses access immediately; the requesting session
+    // survives only so the client can poll the deletion status.
+    await store.revokeOtherSessions(account.id, currentSessionId).catch(() => {});
+    onDeletionRequested?.(job)?.catch?.(() => {});
+    return publicDeletionJob(job);
+  }
+
+  async function getDeletionStatus(accountId) {
+    const job = await store.getLatestDeletionJob(accountId);
+    return publicDeletionJob(job);
+  }
+
+  // ---- invitations (invite-admin surface) ---------------------------------
+  //
+  // Codes are 256-bit random tokens; only their SHA-256 hash is stored and
+  // the plaintext leaves the server exactly once, in the mint response.
+  // The admin token guarding these calls lives in the route.
+
+  async function createInviteCode({ emailHint = null, expiresAt = null } = {}) {
+    const code = newToken();
+    const invite = await store.createInvite({
+      codeHash: hashToken(code),
+      emailHint: typeof emailHint === 'string' && emailHint ? emailHint.slice(0, 254) : null,
+      expiresAt: expiresAt ?? null,
+    });
+    // Never hand the stored hash back: the plaintext code above is the
+    // only credential, and it leaves the server exactly once.
+    const { codeHash: _omit, ...publicInvite } = invite;
+    return { code, invite: publicInvite };
+  }
+
+  async function listInvites() {
+    return store.listInvites();
+  }
+
+  async function revokeInvite(inviteId) {
+    return store.revokeInvite(inviteId);
+  }
+
   /** Per-account generated-avatar configuration (opaque JSON object). */
   async function getAvatarConfig(accountId) {
     const raw = await store.getAvatar(accountId);
@@ -320,6 +539,12 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
     revokeDevice,
     revokeOtherDevices,
     publicAccount,
+    beginDeletion,
+    getDeletionStatus,
+    publicDeletionJob,
+    createInviteCode,
+    listInvites,
+    revokeInvite,
     refreshReuseGraceSec,
   };
 }

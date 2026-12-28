@@ -85,10 +85,26 @@ class AuthViewModel(
          * in again rather than that their sign-in was refused.
          */
         data class TokenExpired(val error: BackendAuthException) : RenewalOutcome
+
+        /**
+         * Private deployment: this verified identity has no account yet and
+         * the bridge requires an invitation code (403 INVITE_REQUIRED).
+         * The gate must NOT lift — there is intentionally no soft landing,
+         * because vault access ahead would be unauthorized. The fix is
+         * entering a code via [submitInviteCode].
+         */
+        data class InviteRequired(val error: BackendAuthException) : RenewalOutcome
+
+        /** The presented invitation code was invalid/used/expired (403 INVITE_INVALID). */
+        data class InviteInvalid(val error: BackendAuthException) : RenewalOutcome
+
+        /** The deployment already holds its maximum number of accounts (403). */
+        data class AccountLimitReached(val error: BackendAuthException) : RenewalOutcome
     }
 
     private enum class RestoreBackendOutcome {
-        READY, TRANSIENT, DEAD, NOT_CONFIGURED, EMAIL_UNVERIFIED, DATABASE_UNAVAILABLE
+        READY, TRANSIENT, DEAD, NOT_CONFIGURED, EMAIL_UNVERIFIED, DATABASE_UNAVAILABLE,
+        INVITE_REQUIRED, ACCOUNT_LIMIT_REACHED
     }
 
     // Single-flight renewal: concurrent token requests (UI calls, workers,
@@ -115,6 +131,25 @@ class AuthViewModel(
         val showSuccess: Boolean = false,
         val isConfigured: Boolean = true,
         val isMock: Boolean = false,
+        /** Invitation code typed after the bridge answered INVITE_REQUIRED. */
+        val inviteCode: String = "",
+        /** True while the sign-in screen should collect an invitation code. */
+        val inviteRequired: Boolean = false,
+        // --- Permanent account deletion -----------------------------------
+        /** Typed confirmation text (must be exactly DELETE to proceed). */
+        val deletionConfirm: String = "",
+        /** Password retyped for fresh reauthentication (password accounts). */
+        val deletionPassword: String = "",
+        /** Deletion machine is actively talking to the bridge/Firebase. */
+        val deletionBusy: Boolean = false,
+        /** Server job status while deletion is in flight (pending-deletion set). */
+        val deletionStatus: AccountDeletionStatus? = null,
+        /** Human-readable progress line for the deletion dialog. */
+        val deletionNotice: String? = null,
+        /** Deletion could not start or finish; the account is still intact. */
+        val deletionError: String? = null,
+        /** Deletion completed everywhere: local session is being torn down. */
+        val deletionComplete: Boolean = false,
     )
 
     private val _state = MutableStateFlow(
@@ -133,8 +168,32 @@ class AuthViewModel(
     fun onConfirmPasswordChange(value: String) =
         _state.update { it.copy(confirmPassword = value, error = null) }
 
+    fun onInviteCodeChange(value: String) =
+        _state.update { it.copy(inviteCode = value, error = null) }
+
+    fun onDeletionConfirmChange(value: String) =
+        _state.update { it.copy(deletionConfirm = value, deletionError = null) }
+
+    fun onDeletionPasswordChange(value: String) =
+        _state.update { it.copy(deletionPassword = value, deletionError = null) }
+
+    fun resetDeletionDialog() {
+        _state.update {
+            it.copy(
+                deletionConfirm = "", deletionPassword = "", deletionBusy = false,
+                deletionStatus = null, deletionNotice = null, deletionError = null,
+                deletionComplete = false,
+            )
+        }
+    }
+
     fun navigate(screen: Screen) =
-        _state.update { it.copy(screen = screen, error = null, notice = null, password = "", confirmPassword = "") }
+        _state.update {
+            it.copy(
+                screen = screen, error = null, notice = null, password = "", confirmPassword = "",
+                inviteCode = "", inviteRequired = false,
+            )
+        }
 
     fun dismissError() = _state.update { it.copy(error = null) }
 
@@ -288,6 +347,9 @@ class AuthViewModel(
     private fun classifyExchangeFailure(e: BackendAuthException): RenewalOutcome = when {
         e.isNotConfigured -> RenewalOutcome.NotConfigured(e)
         e.isEmailNotVerified -> RenewalOutcome.EmailVerificationRequired(e)
+        e.isInviteRequired -> RenewalOutcome.InviteRequired(e)
+        e.isInviteInvalid -> RenewalOutcome.InviteInvalid(e)
+        e.isAccountLimitReached -> RenewalOutcome.AccountLimitReached(e)
         e.isDatabaseUnavailable -> RenewalOutcome.DatabaseUnavailable(e)
         e.isTransient -> RenewalOutcome.Transient(e)
         e.isTokenExpired -> RenewalOutcome.TokenExpired(e)
@@ -397,6 +459,28 @@ class AuthViewModel(
                             )
                         }
                     }
+                    RestoreBackendOutcome.INVITE_REQUIRED -> {
+                        // New identity on an invite-only deployment: gate
+                        // stays down until a valid code is entered on the
+                        // sign-in screen (submitInviteCode). The Firebase
+                        // user object is kept so the code can be redeemed
+                        // against this exact identity without retyping
+                        // credentials.
+                        _state.update {
+                            it.copy(
+                                user = user, screen = Screen.LOGIN, inviteRequired = true,
+                                notice = "This vault is invite-only. Enter the invitation code you were given.",
+                            )
+                        }
+                    }
+                    RestoreBackendOutcome.ACCOUNT_LIMIT_REACHED -> {
+                        _state.update {
+                            it.copy(
+                                user = user, screen = Screen.LOGIN, inviteRequired = false,
+                                error = "This private vault already has its maximum number of accounts.",
+                            )
+                        }
+                    }
                     RestoreBackendOutcome.DATABASE_UNAVAILABLE -> {
                         // Identity verified, but the bridge's account
                         // database is down. The gate lifts (this says
@@ -461,6 +545,13 @@ class AuthViewModel(
                 // exchange cannot change that — route to verification now.
                 is RenewalOutcome.EmailVerificationRequired ->
                     return RestoreBackendOutcome.EMAIL_UNVERIFIED
+                // Invitation outcomes are terminal for this attempt: retrying
+                // the same exchange cannot invent a code or free a slot.
+                is RenewalOutcome.InviteRequired,
+                is RenewalOutcome.InviteInvalid,
+                -> return RestoreBackendOutcome.INVITE_REQUIRED
+                is RenewalOutcome.AccountLimitReached ->
+                    return RestoreBackendOutcome.ACCOUNT_LIMIT_REACHED
                 is RenewalOutcome.DatabaseUnavailable -> {
                     lastWasDatabase = true
                     if (attempt < RESTORE_RENEW_ATTEMPTS - 1) {
@@ -489,12 +580,19 @@ class AuthViewModel(
      * the caller as a soft legacy-secret fallback while the bridge runs
      * with `AUTH_REQUIRED=false`).
      */
-    private suspend fun establishBackendSession(user: AuthUser): BackendAuthException? {
+    private suspend fun establishBackendSession(
+        user: AuthUser,
+        inviteCode: String? = null,
+    ): BackendAuthException? {
         val backendClient = backend ?: return null
-        val idToken = provider.accessToken()?.value
+        val idToken = provider.accessToken(forceRefresh = inviteCode != null)?.value
             ?: return BackendAuthException(null, null, "No identity token available")
         return try {
-            val session = backendClient.exchange(idToken, deviceLabel)
+            val session = if (inviteCode != null) {
+                backendClient.exchangeWithInvite(idToken, deviceLabel, inviteCode)
+            } else {
+                backendClient.exchange(idToken, deviceLabel)
+            }
             sessions.issueBackend(
                 user.uid,
                 AccessToken(session.accessToken, session.accessExpiresAtMs),
@@ -628,6 +726,288 @@ class AuthViewModel(
      * the user signed in). Vault keys/files are untouched: sign-out only
      * affects identity, never the PIN-wrapped master key.
      */
+    /**
+     * Redeems an invitation code for the currently verified identity:
+     * exchanges a force-refreshed Firebase ID token plus the code, stores
+     * the issued session, and only then lifts the gate. Invalid codes and
+     * the account cap are reported distinctly; neither clears the
+     * identity, so correcting the code retries against the same user.
+     */
+    fun submitInviteCode() {
+        val code = _state.value.inviteCode.trim()
+        if (code.isEmpty()) {
+            _state.update { it.copy(error = "Enter your invitation code.") }
+            return
+        }
+        val user = _state.value.user ?: provider.currentUser() ?: run {
+            _state.update { it.copy(error = "Sign in again to finish connecting.") }
+            return
+        }
+        if (_state.value.busy) return
+        setBusy(true)
+        scope.launch {
+            val failure = establishBackendSession(user, inviteCode = code)
+            when {
+                failure == null -> {
+                    _state.update {
+                        it.copy(
+                            busy = false, password = "", inviteCode = "", inviteRequired = false,
+                            error = null, notice = null, user = user, showSuccess = true,
+                        )
+                    }
+                    delay(SUCCESS_DELAY_MS)
+                    _state.update { it.copy(showSuccess = false, authenticated = true) }
+                }
+                failure.isInviteInvalid -> _state.update {
+                    it.copy(busy = false, error = "That invitation code is invalid or has expired.")
+                }
+                failure.isAccountLimitReached -> _state.update {
+                    it.copy(
+                        busy = false, inviteRequired = false,
+                        error = "This private vault already has its maximum number of accounts.",
+                    )
+                }
+                failure.isInviteRequired -> _state.update {
+                    it.copy(busy = false, error = "Enter your invitation code to continue.")
+                }
+                failure.isTransient -> _state.update {
+                    it.copy(busy = false, error = "Couldn't reach the server. Check your connection and try again.")
+                }
+                else -> _state.update {
+                    it.copy(busy = false, error = "Couldn't finish connecting. Try again.")
+                }
+            }
+        }
+    }
+
+    // --- Permanent account deletion ---------------------------------------
+    //
+    // Order is security-load-bearing:
+    //   1. fresh reauthentication (password or Google picker) — refreshes
+    //      Firebase auth_time so the bridge's recency check passes;
+    //   2. beginDeletion on the bridge (typed DELETE + fresh ID token):
+    //      the server verifies, seals the account pending-deletion, and
+    //      durably deletes vault-side data (items, Telegram messages,
+    //      key-backup copies, spool);
+    //   3. poll until the job completes — NEVER report success early;
+    //   4a. server configured with a service account: the bridge deletes
+    //       the Firebase user itself and the job completes (ends 3);
+    //   4b. no service account: the job parks at vault-deleted; the CLIENT
+    //       deletes its own Firebase user, then calls finalize. A 409
+    //       there means cleanup is still running — poll begin's status
+    //       again before retrying finalize.
+    //   5. only after completion: tear down the local session (mirror of
+    //      signOut; the account row is already gone server-side).
+
+    /** Entry point from the profile danger zone. No-op when backend/auth is mock/unconfigured. */
+    fun beginAccountDeletion(context: Context) {
+        val backendClient = backend ?: run {
+            _state.update { it.copy(deletionError = "Account sign-in isn't connected on this device.") }
+            return
+        }
+        if (_state.value.deletionBusy) return
+        if (_state.value.deletionConfirm.trim() != "DELETE") {
+            _state.update { it.copy(deletionError = "Type DELETE to confirm permanent deletion.") }
+            return
+        }
+        val access = sessions.validAccessToken() ?: sessions.storedBackendAccessToken()
+        if (access == null) {
+            _state.update { it.copy(deletionError = "Your session has expired. Please sign in again.") }
+            return
+        }
+        _state.update {
+            it.copy(
+                deletionBusy = true, deletionError = null,
+                deletionNotice = "Confirming it's you…",
+            )
+        }
+        scope.launch {
+            // 1) Fresh reauthentication establishes a recent auth_time.
+            val reauthResult = provider.reauthenticate(context, _state.value.deletionPassword)
+            when (reauthResult) {
+                is AuthResult.Success -> Unit
+                is AuthResult.Cancelled -> {
+                    _state.update {
+                        it.copy(deletionBusy = false, deletionNotice = null,
+                            deletionError = "Deletion cancelled — nothing was deleted.")
+                    }
+                    return@launch
+                }
+                is AuthResult.Error -> {
+                    _state.update {
+                        it.copy(deletionBusy = false, deletionNotice = null,
+                            deletionError = reauthResult.message)
+                    }
+                    return@launch
+                }
+                else -> {
+                    _state.update {
+                        it.copy(deletionBusy = false, deletionNotice = null,
+                            deletionError = "Couldn't confirm your sign-in. Try again.")
+                    }
+                    return@launch
+                }
+            }
+            // 2) Bridge: typed confirmation + fresh ID token.
+            val freshToken = provider.accessToken(forceRefresh = true)?.value
+            if (freshToken.isNullOrBlank()) {
+                _state.update {
+                    it.copy(deletionBusy = false, deletionNotice = null,
+                        deletionError = "Couldn't refresh your sign-in. Try again.")
+                }
+                return@launch
+            }
+            val begin = runCatching {
+                backendClient.beginDeletion(
+                    access,
+                    _state.value.deletionConfirm.trim(),
+                    freshToken,
+                )
+            }
+            val job = begin.getOrNull()
+            if (job == null) {
+                val err = begin.exceptionOrNull() as? BackendAuthException
+                _state.update {
+                    it.copy(
+                        deletionBusy = false, deletionNotice = null,
+                        deletionError = when {
+                            err?.isReauthRequired == true ->
+                                "Please confirm your sign-in again, then retry deletion."
+                            err?.isTransient == true ->
+                                "Couldn't reach the server. Nothing was deleted — check your connection and retry."
+                            else -> "Deletion couldn't start. Nothing was deleted — try again."
+                        },
+                    )
+                }
+                return@launch
+            }
+            _state.update { it.copy(deletionStatus = job, deletionNotice = "Deleting your account…") }
+            pollDeletionToCompletion(backendClient, access, job)
+        }
+    }
+
+    /**
+     * Polls the deletion job to completion (or the client-Firebase step),
+     * then finishes per bridge configuration. Polls are spaced to respect
+     * the bridge's /auth rate limit; a transient poll failure retries
+     * rather than aborting — the job is durable server-side.
+     */
+    private suspend fun pollDeletionToCompletion(
+        backendClient: BackendSessionClient,
+        accessToken: String,
+        initial: AccountDeletionStatus,
+    ) {
+        var current = initial
+        var waitedMs = 0L
+        while (true) {
+            _state.update { it.copy(deletionStatus = current) }
+            when {
+                current.isCompleted -> {
+                    finishDeletionLocally()
+                    return
+                }
+                current.isAwaitingFirebase -> {
+                    _state.update {
+                        it.copy(deletionNotice = "Vault data removed. Deleting your sign-in account…")
+                    }
+                    when (val del = provider.deleteCurrentUser()) {
+                        is AuthResult.Success -> {
+                            finalizeAfterFirebaseDeletion(backendClient, accessToken)
+                            return
+                        }
+                        else -> {
+                            _state.update {
+                                it.copy(
+                                    deletionBusy = false,
+                                    deletionNotice = null,
+                                    deletionError = "Your vault data is removed, but deleting your sign-in account failed. " +
+                                        "Sign in again and retry — the remaining step is only the sign-in account.",
+                                )
+                            }
+                            return
+                        }
+                    }
+                }
+                current.status == "failed" -> {
+                    _state.update {
+                        it.copy(
+                            deletionBusy = false, deletionNotice = null,
+                            deletionError = "Deletion paused on the server (${current.lastError ?: "retry pending"}). " +
+                                "Your account stays sealed until cleanup completes — retry in a moment.",
+                        )
+                    }
+                    return
+                }
+                else -> {
+                    if (waitedMs >= DELETION_POLL_BUDGET_MS) {
+                        _state.update {
+                            it.copy(
+                                deletionBusy = false, deletionNotice = null,
+                                deletionError = "Deletion is taking longer than usual and continues on the server. " +
+                                    "Reopen this dialog to check again.",
+                            )
+                        }
+                        return
+                    }
+                    delay(DELETION_POLL_INTERVAL_MS)
+                    waitedMs += DELETION_POLL_INTERVAL_MS
+                    current = runCatching { backendClient.deletionStatus(accessToken) }
+                        .getOrNull() ?: current
+                }
+            }
+        }
+    }
+
+    /**
+     * Client-Firebase path: after the user deleted their Firebase account,
+     * ask the bridge to finish. 409 (cleanup still running) loops back to
+     * status polling; a bounded number of attempts keeps the dialog sane.
+     */
+    private suspend fun finalizeAfterFirebaseDeletion(
+        backendClient: BackendSessionClient,
+        accessToken: String,
+    ) {
+        var attempts = 0
+        while (attempts < DELETION_FINALIZE_ATTEMPTS) {
+            attempts++
+            val result = runCatching { backendClient.finalizeDeletion(accessToken) }
+            val job = result.getOrNull()
+            if (job != null && job.isCompleted) {
+                finishDeletionLocally()
+                return
+            }
+            val err = result.exceptionOrNull() as? BackendAuthException
+            if (err?.code == "DELETION_NOT_READY" || err?.isTransient == true) {
+                delay(DELETION_POLL_INTERVAL_MS)
+                continue
+            }
+            break
+        }
+        _state.update {
+            it.copy(
+                deletionBusy = false, deletionNotice = null,
+                deletionError = "Your sign-in account is deleted and vault data is removed. " +
+                    "The server finishes its bookkeeping shortly — you can close the app safely.",
+            )
+        }
+    }
+
+    /** Mirrors signOut's teardown plus the deletion fields; only called post-completion. */
+    private fun finishDeletionLocally() {
+        scope.launch {
+            val user = provider.currentUser()
+            if (user != null) provider.signOut()
+            sessions.clear()
+            _state.update {
+                it.copy(
+                    deletionBusy = false, deletionComplete = true, deletionNotice = null,
+                    user = null, authenticated = false, showSuccess = false,
+                    deletionConfirm = "", deletionPassword = "",
+                )
+            }
+        }
+    }
+
     fun signOut() {
         // Invalidate any in-flight renewal first: its result must not be
         // stored after the clear below resurrects the session.
@@ -670,6 +1050,35 @@ class AuthViewModel(
                             busy = false, password = "", user = user,
                             screen = Screen.VERIFY_EMAIL,
                             notice = "One more step: verify your email to continue.",
+                        )
+                    }
+                    return@launch
+                }
+                // Invite-only deployment: a NEW account without a valid
+                // code gets NO soft landing — lifting the gate would be
+                // unauthorized vault access the moment AUTH_REQUIRED is
+                // on. Keep the verified user, show the code field, and
+                // let submitInviteCode finish the exchange.
+                if (failure?.isInviteRequired == true || failure?.isInviteInvalid == true) {
+                    _state.update {
+                        it.copy(
+                            busy = false, password = "", user = user, inviteRequired = true,
+                            error = if (failure?.isInviteInvalid == true) {
+                                "That invitation code is invalid or has expired. Check it and try again."
+                            } else {
+                                null
+                            },
+                            notice = if (failure?.isInviteInvalid == true) null else
+                                "This vault is invite-only. Enter the invitation code you were given.",
+                        )
+                    }
+                    return@launch
+                }
+                if (failure?.isAccountLimitReached == true) {
+                    _state.update {
+                        it.copy(
+                            busy = false, password = "", user = user, inviteRequired = false,
+                            error = "This private vault already has its maximum number of accounts.",
                         )
                     }
                     return@launch
@@ -770,6 +1179,12 @@ class AuthViewModel(
     private companion object {
         const val MIN_PASSWORD_LENGTH = 6
         const val SUCCESS_DELAY_MS = 900L
+        /** Status poll spacing: stays well under the bridge /auth limiter. */
+        private const val DELETION_POLL_INTERVAL_MS = 2_500L
+        /** Overall polling budget before the dialog hands control back. */
+        private const val DELETION_POLL_BUDGET_MS = 180_000L
+        /** Bounded finalize attempts after client-side Firebase deletion. */
+        private const val DELETION_FINALIZE_ATTEMPTS = 6
 
         /** Renew this long before the stored access token actually expires. */
         const val ACCESS_SKEW_MS = 60_000L

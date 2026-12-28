@@ -98,7 +98,7 @@ import com.aegisvault.app.ui.components.formatBytes
 import com.aegisvault.app.ui.screens.auth.PasswordVisibilityState
 import com.aegisvault.app.ui.screens.profile.ProfileAnalytics.AnalyticsRange
 import com.aegisvault.app.di.AppContainer
-import com.aegisvault.app.ui.screens.applock.AppLockSetupDialog
+import androidx.compose.runtime.LaunchedEffect
 import com.aegisvault.app.ui.theme.NeumPalette
 import com.aegisvault.app.ui.theme.NeumTheme
 import com.aegisvault.app.ui.theme.ThemeMode
@@ -130,12 +130,21 @@ fun ProfileScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val palette = NeumTheme.colors
+    val context = LocalContext.current
 
     var showNameDialog by remember { mutableStateOf(false) }
     var showPasswordDialog by remember { mutableStateOf(false) }
     var showCustomRange by remember { mutableStateOf(false) }
     var showRevokeOthersConfirm by remember { mutableStateOf(false) }
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
+    var showDeletionDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.deletionComplete) {
+        if (state.deletionComplete) {
+            showDeletionDialog = false
+            viewModel.resetDeletionDialog()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -220,6 +229,7 @@ fun ProfileScreen(
                     viewModel = viewModel,
                     onChangePassword = { showPasswordDialog = true },
                     onRevokeOthers = { showRevokeOthersConfirm = true },
+                    onDeleteAccount = { showDeletionDialog = true },
                 )
             }
             item {
@@ -245,12 +255,19 @@ fun ProfileScreen(
         }
     }
 
-    state.appLockDialogMode?.let { mode ->
-        AppLockSetupDialog(
-            container = container,
-            mode = mode,
-            onDismiss = viewModel::dismissAppLockDialog,
-            onConfigured = viewModel::dismissAppLockDialog,
+    if (showDeletionDialog) {
+        DeleteAccountDialog(
+            state = state,
+            hasPasswordProvider = state.user?.providers?.contains("password") == true,
+            onDismiss = {
+                if (!state.deletionBusy) {
+                    showDeletionDialog = false
+                    viewModel.resetDeletionDialog()
+                }
+            },
+            onConfirmChange = viewModel::onDeletionConfirmChange,
+            onPasswordChange = viewModel::onDeletionPasswordChange,
+            onConfirm = { viewModel.requestDeletion(context) },
         )
     }
 
@@ -1181,97 +1198,39 @@ private fun SecurityCard(
     viewModel: ProfileViewModel,
     onChangePassword: () -> Unit,
     onRevokeOthers: () -> Unit,
+    onDeleteAccount: () -> Unit,
 ) {
     val user = state.user
     val hasPasswordProvider = user?.providers?.contains("password") == true
 
     SectionCard(title = "Security & devices", palette = palette) {
-        // --- App Lock ---------------------------------------------------
+        // --- Vault auto-lock (unified vault security) -------------------
         Text(
-            text = "App Lock",
+            text = "Vault auto-lock",
             style = MaterialTheme.typography.titleSmall,
             color = palette.textPrimary,
         )
-        if (state.appLockReminderVisible) {
-            Surface(
-                color = palette.accentSoft,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = "Protect your private space.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.textPrimary,
-                        fontWeight = FontWeight.Medium,
+        Text(
+            text = "Lock the vault after the app has been in the background this long. " +
+                "This is the only entry lock — your vault PIN (and optional biometrics) is it.",
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.textSecondary,
+        )
+        val timeoutOptions = listOf(
+            0 to "Immediately",
+            30 to "30 seconds",
+            60 to "1 minute",
+            300 to "5 minutes",
+            -1 to "Never",
+        )
+        timeoutOptions.chunked(3).forEach { rowOptions ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                rowOptions.forEach { (seconds, label) ->
+                    FilterChip(
+                        selected = state.vaultAutoLockTimeoutSeconds == seconds,
+                        onClick = { viewModel.setVaultAutoLockTimeout(seconds) },
+                        label = { Text(label) },
                     )
-                    Text(
-                        text = "Set an app password and enable supported biometrics to protect your vault.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textSecondary,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = viewModel::openAppLockSetup) {
-                            Text("Set up App Lock")
-                        }
-                        TextButton(onClick = viewModel::dismissAppLockReminder) {
-                            Text("Not now", color = palette.textSecondary)
-                        }
-                    }
-                }
-            }
-        }
-        Surface(
-            color = palette.base,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier.padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    Icons.Outlined.Lock,
-                    contentDescription = null,
-                    tint = palette.textSecondary,
-                    modifier = Modifier.size(22.dp),
-                )
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "App Lock",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.textPrimary,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        text = if (state.appLockConfigured) {
-                            val bios = buildList {
-                                if (state.appLockBiometricFingerprint) add("fingerprint")
-                                if (state.appLockBiometricFace) add("face")
-                            }
-                            if (bios.isEmpty()) {
-                                "On · PIN only"
-                            } else {
-                                "On · PIN + ${bios.joinToString(" + ")}"
-                            }
-                        } else {
-                            "Off · optional extra lock before your vault PIN"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textTertiary,
-                    )
-                }
-                TextButton(
-                    onClick = {
-                        if (state.appLockConfigured) viewModel.openAppLockManage()
-                        else viewModel.openAppLockSetup()
-                    },
-                ) {
-                    Text(if (state.appLockConfigured) "Manage" else "Set up")
                 }
             }
         }
@@ -1411,7 +1370,8 @@ private fun SecurityCard(
                     color = palette.textPrimary,
                 )
                 Text(
-                    "Fingerprint or face at vault unlock, when the device supports it.",
+                    "Fingerprint or face at vault unlock, when the device supports it. " +
+                        "Set up once after unlocking with your PIN.",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.textSecondary,
                 )
@@ -1470,6 +1430,38 @@ private fun SecurityCard(
             }
             if (hasPasswordProvider) {
                 TextButton(onClick = onChangePassword) { Text("Change") }
+            }
+        }
+
+        // --- Danger zone: permanent account deletion ----------------------
+        Text(
+            text = "Danger zone",
+            style = MaterialTheme.typography.titleSmall,
+            color = palette.textPrimary,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                Icons.Outlined.Warning,
+                contentDescription = null,
+                tint = palette.danger,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Delete account",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.textPrimary,
+                )
+                Text(
+                    "Permanently deletes your account and removes your vault data. " +
+                        "This cannot be undone.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary,
+                )
+            }
+            TextButton(onClick = onDeleteAccount) {
+                Text("Delete", color = palette.danger)
             }
         }
     }
@@ -1676,6 +1668,74 @@ private fun PersonalizationCard(
 // ---------------------------------------------------------------------------
 // Dialogs
 // ---------------------------------------------------------------------------
+
+@Composable
+private fun DeleteAccountDialog(
+    state: ProfileViewModel.UiState,
+    hasPasswordProvider: Boolean,
+    onDismiss: () -> Unit,
+    onConfirmChange: (String) -> Unit,
+    onPasswordChange: (String) -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val palette = NeumTheme.colors
+    val canConfirm = state.deletionConfirm.trim() == "DELETE" && !state.deletionBusy
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Delete your TELEVAULT account?", color = palette.danger) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "This permanently deletes your account and removes your vault data " +
+                        "(items, stored copies and the sign-in account). It cannot be undone " +
+                        "and your slot in this private vault is freed for someone else.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary,
+                )
+                if (hasPasswordProvider) {
+                    OutlinedTextField(
+                        value = state.deletionPassword,
+                        onValueChange = onPasswordChange,
+                        label = { Text("Confirm your password") },
+                        singleLine = true,
+                        enabled = !state.deletionBusy,
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                OutlinedTextField(
+                    value = state.deletionConfirm,
+                    onValueChange = onConfirmChange,
+                    label = { Text("Type DELETE to confirm") },
+                    singleLine = true,
+                    enabled = !state.deletionBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                state.deletionNotice?.let { notice ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(notice, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                    }
+                }
+                state.deletionError?.let { error ->
+                    Text(error, style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm, enabled = canConfirm) {
+                Text(
+                    if (state.deletionBusy) "Deleting…" else "Delete permanently",
+                    color = palette.danger,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !state.deletionBusy) { Text("Cancel") }
+        },
+    )
+}
 
 @Composable
 private fun ConfirmDialog(

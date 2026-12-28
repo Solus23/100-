@@ -26,6 +26,8 @@ import { createRateLimiter } from './middleware/rateLimit.js';
 import { requestLog } from './middleware/requestLog.js';
 import { errorHandler, notFoundHandler } from './middleware/errors.js';
 import { createUploadService } from './services/uploadService.js';
+import { createAccountDeletionWorker } from './services/accountDeletion.js';
+import { createFirebaseAdminDeleter } from './services/firebaseAdmin.js';
 import { logger } from './lib/logger.js';
 import { resolveDependency } from './lib/ready.js';
 
@@ -107,6 +109,14 @@ export function createApp({ config, store: storeDep, gateway: gatewayDep, tempSt
     idTokenVerifierDep === undefined
       ? createIdTokenVerifier({ projectId: config.auth?.firebaseProjectId })
       : idTokenVerifierDep;
+  // Key-backup store created early: the first-account legacy-claim closure
+  // below closes over it (the /key-backup router reuses the same instance).
+  const keyBackupStoreEarly = keyBackupStoreDep ?? createKeyBackupStore(config);
+
+  // The deletion worker is assembled further down (it needs the media
+  // store); holders let the session service kick it before that exists.
+  const deletionState = { worker: null };
+
   const sessionService = createSessionService({
     verifier: idTokenVerifier,
     store: accountStore,
@@ -114,6 +124,21 @@ export function createApp({ config, store: storeDep, gateway: gatewayDep, tempSt
     refreshTtlSec: config.auth?.refreshTtlSec,
     refreshReuseGraceSec: config.auth?.refreshReuseGraceSec,
     now: sessionNowDep,
+    inviteOnly: config.auth?.inviteOnly ?? false,
+    maxAccounts: config.auth?.maxAccounts ?? 5,
+    approvedEmails: config.auth?.approvedEmails ?? [],
+    claimUnownedOnFirstAccount: config.auth?.claimUnownedOnFirstAccount ?? false,
+    deletionRecentAuthSec: config.auth?.deletionRecentAuthSec ?? 600,
+    onDeletionRequested: (job) => deletionState.worker?.kick(job),
+    onFirstAccountClaim: async (accountId) => {
+      // One-time migration marker: the unowned pre-ownership pool (items +
+      // pooled key backup) belongs to the first account. Guarded by a
+      // durable meta row so a later account can never re-claim it.
+      if (await accountStore.getMeta('legacy-claimed-by')) return;
+      await store.claimUnownedItems(accountId);
+      await keyBackupStoreEarly.claimLegacy(accountId).catch(() => {});
+      await accountStore.setMeta('legacy-claimed-by', accountId);
+    },
   });
 
   app.get('/ping', ping);
@@ -124,7 +149,14 @@ export function createApp({ config, store: storeDep, gateway: gatewayDep, tempSt
   app.use(
     '/auth',
     createRateLimiter({ windowMs: 60_000, max: 30 }),
-    createAuthRouter({ config, sessionService }),
+    createAuthRouter({
+      config,
+      sessionService,
+      deletionWorker: {
+        finalizeClientDeletion: (accountId) =>
+          deletionState.worker?.finalizeClientDeletion(accountId) ?? null,
+      },
+    }),
   );
 
   // ---- authenticated ---------------------------------------------------
@@ -172,8 +204,26 @@ export function createApp({ config, store: storeDep, gateway: gatewayDep, tempSt
   // Encrypted master-key backups: a wrapped copy of the vault master key so a
   // reinstall can recover the ORIGINAL key instead of minting a new one and
   // orphaning every stored file. Same opaque-blob contract as /backup-index.
-  const keyBackupStore = keyBackupStoreDep ?? createKeyBackupStore(config);
+  const keyBackupStore = keyBackupStoreEarly;
   const keyBackupRouter = createKeyBackupRouter({ gateway, tempStorage, config, keyBackupStore });
+
+  // Permanent account deletion: durable jobs executed against the owner's
+  // data only, retried by this worker until Telegram/Firebase cleanup is
+  // verifiably done. fs the interval is unref'd so test processes exit.
+  const firebaseAdmin = createFirebaseAdminDeleter({
+    serviceAccountJson: config.auth?.firebaseServiceAccountJson ?? null,
+  });
+  deletionState.worker = createAccountDeletionWorker({
+    accountStore,
+    store,
+    mediaStore,
+    keyBackupStore,
+    gateway,
+    tempStorage,
+    firebaseAdmin,
+  });
+  deletionState.worker.start();
+  app.locals.deletionWorker = deletionState.worker;
   app.use('/key-backup', auth, createRateLimiter({ windowMs: 60_000, max: 10 }), keyBackupRouter);
 
   app.get('/', (req, res) => {
@@ -189,6 +239,12 @@ export function createApp({ config, store: storeDep, gateway: gatewayDep, tempSt
         'GET /auth/devices',
         'PUT /auth/recovery-envelope',
         'GET /auth/recovery-envelope',
+        'POST /auth/delete-account',
+        'GET /auth/delete-account/status',
+        'POST /auth/delete-account/finalize',
+        'POST /auth/invites (invite-admin token)',
+        'GET /auth/invites (invite-admin token)',
+        'DELETE /auth/invites/:id (invite-admin token)',
         'GET /health',
         'POST /upload',
         'GET /stream/:messageId',

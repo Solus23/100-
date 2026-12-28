@@ -22,8 +22,10 @@ export function createUploadService({ store, gateway, config, tempStorage }) {
    * @param {Express.Multer.File & { path: string }} params.file encrypted payload
    * @param {Express.Multer.File | undefined} params.thumb encrypted thumbnail
    * @param {Record<string, unknown>} params.fields validated multipart fields
+   * @param {string|null} [params.ownerId] authenticated account id; null for
+   *   the transitional legacy-secret pool (claimable by the first account)
    */
-  async function processUpload({ file, thumb, fields }) {
+  async function processUpload({ file, thumb, fields, ownerId = null }) {
     if (!file) throw badRequest('A `file` field is required (multipart/form-data)');
     // `multer` decodes the filename from the multipart header verbatim; only
     // the last path segment is ever used, and it is fully sanitised here.
@@ -103,6 +105,7 @@ export function createUploadService({ store, gateway, config, tempStorage }) {
         content_sha256: fields.content_sha256 ?? null,
         part_index: fields.part_index ?? null,
         total_parts: fields.total_parts ?? null,
+        owner_id: ownerId ?? null,
       });
 
       return item;

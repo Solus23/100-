@@ -8,6 +8,7 @@ import com.aegisvault.app.core.security.MasterKeyBackup
 import com.aegisvault.app.core.security.VaultKeyStore
 import com.aegisvault.app.domain.backup.isNoBackup
 import com.aegisvault.app.core.security.VaultSession
+import javax.crypto.Cipher
 import com.aegisvault.app.di.AppContainer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -87,6 +88,13 @@ class UnlockViewModel(private val container: AppContainer) : ViewModel() {
         val error: String? = null,
         val biometricAvailable: Boolean = false,
         val biometricEnrolled: Boolean = false,
+        /**
+         * A successful PIN unlock just happened with biometric unlock
+         * enabled but no Keystore wrap yet: the host activity shows one
+         * enrollment prompt (CryptoObject) and calls
+         * [completeBiometricEnrollment] / [cancelBiometricEnrollment].
+         */
+        val pendingBiometricEnrollment: Boolean = false,
         val unlocked: Boolean = false,
         /** Authoritative authentication phase (see [AuthPhase]). */
         val phase: AuthPhase = AuthPhase.INITIALIZING,
@@ -135,12 +143,17 @@ class UnlockViewModel(private val container: AppContainer) : ViewModel() {
     private fun resolveAuthPhase() {
         viewModelScope.launch {
             val presence = withContext(Dispatchers.IO) {
+                // Migration: older versions cached the RAW vault key for
+                // biometric unlock. That copy must not survive — delete it
+                // on first read under this version. Biometric unlock then
+                // requires explicit (re-)enrollment after a PIN unlock.
+                runCatching { keyStore.deleteLegacyBiometricCache() }
                 pollVaultPresence(read = { keyStore.vaultPresence() })
             }
             _state.value = when (presence) {
                 VaultKeyStore.VaultPresence.PRESENT -> UiState(
                     phase = AuthPhase.LOCKED,
-                    biometricEnrolled = runCatching { keyStore.hasBiometricCache() }
+                    biometricEnrolled = runCatching { keyStore.hasBiometricWrapped() }
                         .getOrDefault(false),
                 )
                 VaultKeyStore.VaultPresence.ABSENT -> UiState(
@@ -628,17 +641,58 @@ class UnlockViewModel(private val container: AppContainer) : ViewModel() {
             // Lock overwrites the plaintext projection; rebuild it from the
             // ciphertext so the gallery is not title-less on the second unlock.
             withContext(Dispatchers.IO) { runCatching { container.repository.restoreNames() } }
-            if (container.settings.biometricUnlock) {
-                session.keysOrNull()?.vaultKey?.let(keyStore::cacheForBiometrics)
-            }
-            _state.value = _state.value.copy(isBusy = false, unlocked = true, phase = AuthPhase.UNLOCKED, error = null)
+            // Biometric unlock is now Keystore wrapping, which needs an
+            // authenticated enrollment prompt the ViewModel cannot show:
+            // flag it and let the host activity run exactly one prompt.
+            // The legacy raw-key cache is deleted on the way (migration).
+            runCatching { keyStore.deleteLegacyBiometricCache() }
+            val pendingEnrollment = container.settings.biometricUnlock &&
+                _state.value.biometricAvailable &&
+                runCatching { !keyStore.hasBiometricWrapped() }.getOrDefault(false)
+            _state.value = _state.value.copy(
+                isBusy = false, unlocked = true, phase = AuthPhase.UNLOCKED, error = null,
+                pendingBiometricEnrollment = pendingEnrollment,
+                biometricEnrolled = runCatching { keyStore.hasBiometricWrapped() }.getOrDefault(false),
+            )
         }
     }
 
-    /** Biometric path: only available after at least one successful PIN unlock. */
-    fun unlockWithBiometrics() {
-        val vaultKey = keyStore.biometricCachedKey() ?: run {
+    /**
+     * Prepares the decrypt cipher for biometric unlock, or null when no
+     * wrapped key exists (biometrics never enrolled, disabled, or the
+     * Keystore key was invalidated by a new biometric enrollment — in
+     * which case the stale wrap is cleared so the UI falls back to PIN
+     * and re-enrollment can happen after the next PIN unlock).
+     */
+    fun prepareBiometricDecrypt(): Cipher? {
+        val (iv, _) = keyStore.biometricWrapped() ?: return null
+        return runCatching { keyStore.biometricDecryptCipher(iv) }
+            .onFailure {
+                Log.w(TAG, "biometric decrypt cipher unavailable; clearing wrap", it)
+                keyStore.clearBiometricWrapped()
+                _state.value = _state.value.copy(biometricEnrolled = false)
+            }
+            .getOrNull()
+    }
+
+    /**
+     * Completes biometric unlock with the AUTHENTICATED cipher from the
+     * prompt: unwraps the vault key and opens the same session a PIN
+     * unlock would. The decrypted bytes exist only for this call.
+     */
+    fun unlockWithBiometricCipher(cipher: Cipher) {
+        val (_, ciphertext) = keyStore.biometricWrapped() ?: run {
             _state.value = _state.value.copy(error = "Enter your PIN once to enable biometrics")
+            return
+        }
+        val vaultKey = runCatching { cipher.doFinal(ciphertext) }.getOrNull() ?: run {
+            // Wrapped under a key that no longer matches (new biometric
+            // enrolled) — drop the stale wrap and fall back to PIN.
+            keyStore.clearBiometricWrapped()
+            _state.value = _state.value.copy(
+                biometricEnrolled = false,
+                error = "Biometric unlock no longer works — enter your PIN to set it up again.",
+            )
             return
         }
         session.unlock(vaultKey)
@@ -648,6 +702,45 @@ class UnlockViewModel(private val container: AppContainer) : ViewModel() {
             runCatching { container.repository.restoreNames() }
         }
         _state.value = _state.value.copy(unlocked = true, phase = AuthPhase.UNLOCKED, error = null)
+    }
+
+    /** Encrypt cipher for the one-time enrollment prompt, or null if unavailable. */
+    fun prepareBiometricEncrypt(): Cipher? =
+        runCatching { keyStore.newBiometricEncryptCipher() }
+            .onFailure { Log.w(TAG, "biometric enrollment cipher unavailable", it) }
+            .getOrNull()
+
+    /**
+     * Wraps the session vault key under the just-authenticated cipher and
+     * persists the result. The raw key never leaves [VaultSession] except
+     * into this Keystore encryption.
+     */
+    fun completeBiometricEnrollment(cipher: Cipher) {
+        val vaultKey = session.keysOrNull()?.vaultKey
+        if (vaultKey == null) {
+            _state.value = _state.value.copy(pendingBiometricEnrollment = false)
+            return
+        }
+        val wrapped = runCatching { cipher.doFinal(vaultKey) }.getOrNull()
+        val iv = cipher.iv
+        if (wrapped == null || iv == null) {
+            _state.value = _state.value.copy(
+                pendingBiometricEnrollment = false,
+                error = "Couldn't set up biometric unlock. Your PIN still works.",
+            )
+            return
+        }
+        keyStore.saveBiometricWrapped(iv, wrapped)
+        wrapped.fill(0)
+        _state.value = _state.value.copy(
+            pendingBiometricEnrollment = false,
+            biometricEnrolled = true,
+        )
+    }
+
+    /** Enrollment prompt dismissed: stay PIN-only until the next successful PIN unlock. */
+    fun cancelBiometricEnrollment() {
+        _state.value = _state.value.copy(pendingBiometricEnrollment = false)
     }
 
     /**
@@ -676,7 +769,10 @@ class UnlockViewModel(private val container: AppContainer) : ViewModel() {
 
     fun lock() {
         session.lock()
-        if (!container.settings.biometricUnlock) keyStore.clearBiometricKey()
+        // The Keystore wrap (ciphertext only) survives the lock while
+        // biometric unlock is enabled — that is what makes biometric
+        // unlock possible. Disabling the setting destroys it.
+        if (!container.settings.biometricUnlock) keyStore.clearBiometricWrapped()
         container.repository.unbind()
         // Order matters: the purge needs the codec gone first so a concurrent
         // read cannot re-populate a title after the UPDATE lands.

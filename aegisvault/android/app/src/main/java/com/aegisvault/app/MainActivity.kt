@@ -50,8 +50,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aegisvault.app.di.AppContainer
-import com.aegisvault.app.core.security.AppLockVerifier
-import com.aegisvault.app.ui.screens.applock.AppLockGateScreen
+import com.aegisvault.app.ui.screens.unlock.AuthPhase
 
 /**
  * The single Activity.
@@ -195,15 +194,16 @@ class MainActivity : AppCompatActivity() {
 
         biometricGate = BiometricGate(this)
         autoLock = AutoLockController(
-            graceMillis = AppLockVerifier.timeoutSecondsToGraceMs(
-                container.settings.state.value.appLockTimeoutSeconds,
+            graceMillis = vaultTimeoutToGraceMs(
+                container.settings.state.value.vaultAutoLockTimeoutSeconds,
             ),
         )
-        // Keep the background grace in step with the App Lock timeout setting.
+        // Keep the background grace in step with the unified vault
+        // auto-lock timeout (Profile → Security).
         lifecycleScope.launch {
             container.settings.state.collect { settings ->
                 autoLock.setGraceMillis(
-                    AppLockVerifier.timeoutSecondsToGraceMs(settings.appLockTimeoutSeconds),
+                    vaultTimeoutToGraceMs(settings.vaultAutoLockTimeoutSeconds),
                 )
             }
         }
@@ -214,6 +214,7 @@ class MainActivity : AppCompatActivity() {
         // ever happens while the unlock screen is visible.
         unlockViewModel.lifecycleOwner = this
         unlockViewModel.setBiometricAvailability(biometricGate.canAuthenticate())
+        observeBiometricEnrollment()
 
         registerLaunchers()
 
@@ -232,19 +233,10 @@ class MainActivity : AppCompatActivity() {
                         .fillMaxSize()
                         .background(MaterialTheme.colorScheme.background),
                 ) {
-                    // App Lock gate: when configured, nothing else renders —
-                    // not even the intro or auth flow — until the separate
-                    // App Lock PIN (or chosen biometrics) passes. Passing is
-                    // per-process: a cold start always gates again.
-                    val appLockSettings by container.settings.state.collectAsStateWithLifecycle()
-                    var appLockPassed by remember { mutableStateOf(false) }
-                    if (appLockSettings.appLockConfigured && !appLockPassed) {
-                        AppLockGateScreen(
-                            container = container,
-                            onUnlocked = { appLockPassed = true },
-                        )
-                    } else {
-                        AegisNavHost(
+                    // No separate App Lock gate: the vault PIN (with optional
+                    // biometric unlock of the SAME vault) is the only entry
+                    // authentication, enforced by the unlock flow below.
+                    AegisNavHost(
                         container = container,
                         unlockViewModel = unlockViewModel,
                         themeMode = active,
@@ -256,8 +248,7 @@ class MainActivity : AppCompatActivity() {
                         onConsumeExternalTab = { externalTab = null },
                         sharedUris = sharedUris,
                         onConsumeSharedUris = { sharedUris = emptyList() },
-                        )
-                    }
+                    )
                 }
             }
         }
@@ -519,24 +510,76 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Vault auto-lock grace mapping: -1 (never) becomes effectively
+     * infinite; 0 locks immediately on return; anything else is seconds.
+     * (Carried over from the removed App Lock timeout semantics.)
+     */
+    private fun vaultTimeoutToGraceMs(seconds: Int): Long =
+        if (seconds < 0) Long.MAX_VALUE / 2 else seconds.toLong() * 1000L
+
+    /**
+     * Biometric unlock: the prompt authenticates a Keystore decrypt cipher
+     * (CryptoObject); only the authenticated cipher may unwrap the vault
+     * key. Cancelling falls back to the PIN field — never an error state.
+     */
     private fun promptBiometrics() {
-        if (!biometricGate.canAuthenticate()) {
-            unlockViewModel.showError("No biometric hardware enrolled")
+        val cipher = unlockViewModel.prepareBiometricDecrypt() ?: run {
+            unlockViewModel.showError("Enter your PIN once to enable biometrics")
             return
         }
-        biometricGate.authenticate(
-            title = "Unlock AegisVault",
+        biometricGate.authenticateWithCrypto(
+            cipher = cipher,
+            title = "Unlock TELEVAULT",
             subtitle = "Confirm it is you",
-        ) { result ->
-            when (result) {
-                is BiometricGate.Result.Success -> unlockViewModel.unlockWithBiometrics()
-                // Cancelling the prompt is a choice, not an error: saying
-                // "cancelled" in red would be noise on every back-out.
-                is BiometricGate.Result.Cancelled -> Unit
-                is BiometricGate.Result.Unavailable -> unlockViewModel.showError(
-                    "Biometrics are not available on this device",
+            onSuccess = { authenticated -> unlockViewModel.unlockWithBiometricCipher(authenticated) },
+            onError = { result ->
+                when (result) {
+                    is BiometricGate.Result.Cancelled -> Unit
+                    is BiometricGate.Result.Unavailable -> unlockViewModel.showError(
+                        "Biometrics are not available on this device",
+                    )
+                    is BiometricGate.Result.Failed -> unlockViewModel.showError(result.message)
+                    else -> Unit
+                }
+            },
+        )
+    }
+
+    /**
+     * Runs the one-time biometric enrollment prompt after a PIN unlock when
+     * biometric unlock is enabled but no Keystore wrap exists yet. Explicit
+     * by construction: the prompt itself IS the setup step, and dismissing
+     * it leaves the vault PIN-only until the next PIN unlock.
+     */
+    private var biometricEnrollmentInFlight = false
+
+    private fun observeBiometricEnrollment() {
+        lifecycleScope.launch {
+            unlockViewModel.state.collect { state ->
+                if (state.phase != AuthPhase.UNLOCKED) {
+                    biometricEnrollmentInFlight = false
+                    return@collect
+                }
+                if (!state.pendingBiometricEnrollment || biometricEnrollmentInFlight) return@collect
+                val cipher = unlockViewModel.prepareBiometricEncrypt() ?: run {
+                    unlockViewModel.cancelBiometricEnrollment()
+                    return@collect
+                }
+                biometricEnrollmentInFlight = true
+                biometricGate.authenticateWithCrypto(
+                    cipher = cipher,
+                    title = "Enable biometric unlock",
+                    subtitle = "Confirm it is you to finish setup",
+                    onSuccess = { authenticated ->
+                        biometricEnrollmentInFlight = false
+                        unlockViewModel.completeBiometricEnrollment(authenticated)
+                    },
+                    onError = {
+                        biometricEnrollmentInFlight = false
+                        unlockViewModel.cancelBiometricEnrollment()
+                    },
                 )
-                is BiometricGate.Result.Failed -> unlockViewModel.showError(result.message)
             }
         }
     }

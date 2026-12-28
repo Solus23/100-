@@ -63,6 +63,25 @@ services:
       - key: AUTH_REQUIRED
         value: "false"
 
+      # ---- private five-user deployment -----------------------------------
+      # Keep INVITE_ONLY=false until invite redemption is ready; new
+      # accounts then need a single-use code (POST /auth/invites, guarded
+      # by INVITE_ADMIN_TOKEN). MAX_ACCOUNTS caps vault_accounts rows.
+      - key: INVITE_ONLY
+        value: "false"
+      - key: MAX_ACCOUNTS
+        value: "5"
+      - key: CLAIM_UNOWNED_ON_FIRST_ACCOUNT
+        value: "false"
+      - key: DELETION_RECENT_AUTH_SEC
+        value: "600"
+      - key: INVITE_ADMIN_TOKEN
+        sync: false
+      # Optional: when set, the server deletes the Firebase user during
+      # account deletion itself; blank = client deletes then finalizes.
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+
       # ---- tuning (safe to bake in) --------------------------------------
       - key: NODE_VERSION
         value: "22"

@@ -72,6 +72,53 @@ CREATE TABLE IF NOT EXISTS user_avatars (
   updated_at  timestamptz NOT NULL DEFAULT now()
 )`;
 
+// Private five-user deployment: single-use invitation codes. Only the
+// SHA-256 hash of a code is stored; the plaintext exists exactly once, in
+// the admin response that minted it. `used_by` records the Firebase UID
+// that consumed the code (retained after account deletion as an audit
+// trace; it is not a credential).
+export const INVITE_TABLE_DDL = `
+CREATE TABLE IF NOT EXISTS vault_invites (
+  id          text PRIMARY KEY,
+  code_hash   text NOT NULL UNIQUE,
+  email_hint  text,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  expires_at  timestamptz,
+  used_at     timestamptz,
+  used_by     text,
+  revoked_at  timestamptz
+)`;
+
+// Permanent account deletion workflow state. One active job per account
+// (partial unique index): the job row is the durable retry record when
+// Telegram or Firebase deletion is temporarily unavailable, so a
+// half-deleted account is resumed by the worker instead of forgotten.
+export const DELETION_JOB_TABLE_DDL = `
+CREATE TABLE IF NOT EXISTS vault_deletion_jobs (
+  id            text PRIMARY KEY,
+  account_id    text NOT NULL,
+  firebase_uid  text NOT NULL,
+  status        text NOT NULL DEFAULT 'pending',
+  step          text,
+  attempts      integer NOT NULL DEFAULT 0,
+  last_error    text,
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  updated_at    timestamptz NOT NULL DEFAULT now(),
+  completed_at  timestamptz
+)`;
+
+// Tiny key/value store for deployment markers that must survive restarts
+// (currently: which account claimed the pre-ownership legacy pool).
+export const META_TABLE_DDL = `
+CREATE TABLE IF NOT EXISTS vault_meta (
+  key        text PRIMARY KEY,
+  value      text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+)`;
+
+/** Deletion-job statuses that block a second active job for one account. */
+export const ACTIVE_DELETION_STATUSES = ['pending', 'running', 'failed', 'vault-deleted'];
+
 // RLS on, no policies: anon/authenticated PostgREST roles are denied
 // outright; the bridge's postgres/service_role connection (BYPASSRLS)
 // keeps full access. Firebase UIDs are not Supabase auth.uid() values,
@@ -84,6 +131,15 @@ const SESSION_ACCESS_INDEX_DDL =
   'CREATE INDEX IF NOT EXISTS vault_sessions_access_hash_idx ON vault_sessions (access_hash)';
 const SESSION_REFRESH_INDEX_DDL =
   'CREATE INDEX IF NOT EXISTS vault_sessions_refresh_hash_idx ON vault_sessions (refresh_hash)';
+const INVITE_RLS_DDL = 'ALTER TABLE vault_invites ENABLE ROW LEVEL SECURITY';
+const INVITE_HASH_INDEX_DDL =
+  'CREATE INDEX IF NOT EXISTS vault_invites_hash_idx ON vault_invites (code_hash)';
+const DELETION_RLS_DDL = 'ALTER TABLE vault_deletion_jobs ENABLE ROW LEVEL SECURITY';
+const DELETION_ACTIVE_INDEX_DDL =
+  "CREATE UNIQUE INDEX IF NOT EXISTS vault_deletion_jobs_active_idx ON vault_deletion_jobs (account_id) WHERE status IN ('pending', 'running', 'failed', 'vault-deleted')";
+const DELETION_STATUS_INDEX_DDL =
+  'CREATE INDEX IF NOT EXISTS vault_deletion_jobs_status_idx ON vault_deletion_jobs (status)';
+const META_RLS_DDL = 'ALTER TABLE vault_meta ENABLE ROW LEVEL SECURITY';
 
 function copyAccount(a) {
   return a ? { ...a, providers: [...a.providers] } : null;
@@ -142,12 +198,47 @@ function sessionRowToRecord(row) {
   };
 }
 
+function inviteRowToRecord(row) {
+  if (!row) return null;
+  const iso = (v) => (v === null || v === undefined ? null : v instanceof Date ? v.toISOString() : String(v));
+  return {
+    id: row.id,
+    codeHash: row.code_hash,
+    emailHint: row.email_hint ?? null,
+    expiresAt: iso(row.expires_at),
+    createdAt: iso(row.created_at),
+    usedAt: iso(row.used_at),
+    usedBy: row.used_by ?? null,
+    revokedAt: iso(row.revoked_at),
+  };
+}
+
+function deletionJobRowToRecord(row) {
+  if (!row) return null;
+  const iso = (v) => (v === null || v === undefined ? null : v instanceof Date ? v.toISOString() : String(v));
+  return {
+    id: row.id,
+    accountId: row.account_id,
+    firebaseUid: row.firebase_uid,
+    status: row.status,
+    step: row.step ?? null,
+    attempts: Number(row.attempts ?? 0),
+    lastError: row.last_error ?? null,
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
+    completedAt: iso(row.completed_at),
+  };
+}
+
 /** Shared contract implementation over in-memory maps. */
 export function createMemoryAccountStore() {
   const accountsById = new Map();
   const accountsByUid = new Map();
   const sessionsById = new Map();
   const avatarsByAccount = new Map();
+  const invitesByHash = new Map();
+  const deletionJobsById = new Map();
+  const metaByKey = new Map();
 
   return {
     kind: 'memory',
@@ -302,6 +393,169 @@ export function createMemoryAccountStore() {
       avatarsByAccount.set(accountId, configJson);
       return configJson;
     },
+
+    async countActiveAccounts() {
+      // Accounts occupying a slot: every stored row (active, disabled and
+      // pending-deletion all still exist until final cleanup deletes them).
+      return accountsById.size;
+    },
+
+    async setAccountStatus(accountId, status) {
+      const account = accountsById.get(accountId);
+      if (!account) return null;
+      account.status = status;
+      return copyAccount(account);
+    },
+
+    async deleteAccount(accountId) {
+      const account = accountsById.get(accountId);
+      if (!account) return false;
+      accountsById.delete(accountId);
+      accountsByUid.delete(account.firebaseUid);
+      for (const [sessionId, session] of sessionsById) {
+        if (session.accountId === accountId) sessionsById.delete(sessionId);
+      }
+      avatarsByAccount.delete(accountId);
+      return true;
+    },
+
+    async deleteAvatar(accountId) {
+      avatarsByAccount.delete(accountId);
+    },
+
+    // --- invitations (private five-user deployment) -------------------------
+
+    async createInvite({ codeHash, emailHint, expiresAt }) {
+      const invite = {
+        id: randomUUID(),
+        codeHash,
+        emailHint: emailHint ?? null,
+        expiresAt: expiresAt ?? null,
+        createdAt: new Date().toISOString(),
+        usedAt: null,
+        usedBy: null,
+        revokedAt: null,
+      };
+      invitesByHash.set(codeHash, invite);
+      return { ...invite };
+    },
+
+    async findInviteByHash(codeHash) {
+      const invite = invitesByHash.get(codeHash);
+      return invite ? { ...invite } : null;
+    },
+
+    async consumeInvite(inviteId, firebaseUid) {
+      for (const invite of invitesByHash.values()) {
+        if (invite.id !== inviteId) continue;
+        if (invite.usedAt || invite.revokedAt) return false;
+        if (invite.expiresAt && Date.parse(invite.expiresAt) <= Date.now()) return false;
+        invite.usedAt = new Date().toISOString();
+        invite.usedBy = firebaseUid;
+        return true;
+      }
+      return false;
+    },
+
+    async revokeInvite(inviteId) {
+      for (const invite of invitesByHash.values()) {
+        if (invite.id === inviteId && !invite.revokedAt) {
+          invite.revokedAt = new Date().toISOString();
+          return true;
+        }
+      }
+      return false;
+    },
+
+    async listInvites() {
+      // Metadata only for the admin surface — never the code or its hash.
+      return [...invitesByHash.values()].map((invite) => ({
+        id: invite.id,
+        emailHint: invite.emailHint,
+        createdAt: invite.createdAt,
+        expiresAt: invite.expiresAt,
+        usedAt: invite.usedAt,
+        usedBy: invite.usedBy,
+        revokedAt: invite.revokedAt,
+      }));
+    },
+
+    // --- account-deletion jobs ----------------------------------------------
+
+    async createDeletionJob({ accountId, firebaseUid }) {
+      for (const job of deletionJobsById.values()) {
+        if (job.accountId === accountId && ACTIVE_DELETION_STATUSES.includes(job.status)) {
+          return { ...job };
+        }
+      }
+      const nowIso = new Date().toISOString();
+      const job = {
+        id: randomUUID(),
+        accountId,
+        firebaseUid,
+        status: 'pending',
+        step: null,
+        attempts: 0,
+        lastError: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      };
+      deletionJobsById.set(job.id, job);
+      return { ...job };
+    },
+
+    async getActiveDeletionJob(accountId) {
+      for (const job of deletionJobsById.values()) {
+        if (job.accountId === accountId && ACTIVE_DELETION_STATUSES.includes(job.status)) {
+          return { ...job };
+        }
+      }
+      return null;
+    },
+
+    async getDeletionJob(id) {
+      const job = deletionJobsById.get(id);
+      return job ? { ...job } : null;
+    },
+
+    async getLatestDeletionJob(accountId) {
+      let latest = null;
+      for (const job of deletionJobsById.values()) {
+        if (job.accountId !== accountId) continue;
+        if (!latest || job.createdAt >= latest.createdAt) latest = job;
+      }
+      return latest ? { ...latest } : null;
+    },
+
+    async updateDeletionJob(id, patch) {
+      const job = deletionJobsById.get(id);
+      if (!job) return null;
+      for (const field of ['status', 'step', 'attempts', 'lastError']) {
+        if (Object.prototype.hasOwnProperty.call(patch, field)) job[field] = patch[field];
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'completedAt')) {
+        job.completedAt = patch.completedAt;
+      }
+      job.updatedAt = new Date().toISOString();
+      return { ...job };
+    },
+
+    async listActionableDeletionJobs() {
+      return [...deletionJobsById.values()]
+        .filter((job) => ACTIVE_DELETION_STATUSES.includes(job.status))
+        .map((job) => ({ ...job }));
+    },
+
+    // --- deployment markers ---------------------------------------------------
+
+    async getMeta(key) {
+      return metaByKey.get(key) ?? null;
+    },
+
+    async setMeta(key, value) {
+      metaByKey.set(key, value);
+    },
   };
 }
 
@@ -319,6 +573,15 @@ export function createPostgresAccountStore(pool) {
       await pool.query(SESSION_REFRESH_INDEX_DDL);
       await pool.query(ACCOUNT_RLS_DDL);
       await pool.query(SESSION_RLS_DDL);
+      await pool.query(INVITE_TABLE_DDL);
+      await pool.query(INVITE_HASH_INDEX_DDL);
+      await pool.query(INVITE_RLS_DDL);
+      await pool.query(DELETION_JOB_TABLE_DDL);
+      await pool.query(DELETION_ACTIVE_INDEX_DDL);
+      await pool.query(DELETION_STATUS_INDEX_DDL);
+      await pool.query(DELETION_RLS_DDL);
+      await pool.query(META_TABLE_DDL);
+      await pool.query(META_RLS_DDL);
     })();
     return schemaReady;
   };
@@ -483,6 +746,201 @@ export function createPostgresAccountStore(pool) {
       );
       return configJson;
     },
+
+    async countActiveAccounts() {
+      await ensureSchema();
+      // Accounts occupying a slot: every stored row (active, disabled and
+      // pending-deletion all still exist until final cleanup deletes them).
+      const { rows } = await pool.query('SELECT COUNT(*)::int AS n FROM vault_accounts');
+      return Number(rows[0]?.n ?? 0);
+    },
+
+    async setAccountStatus(accountId, status) {
+      await ensureSchema();
+      const { rows } = await pool.query(
+        'UPDATE vault_accounts SET status = $2 WHERE id = $1 RETURNING *',
+        [accountId, status],
+      );
+      return accountRowToRecord(rows[0] ?? null);
+    },
+
+    async deleteAccount(accountId) {
+      await ensureSchema();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('DELETE FROM vault_sessions WHERE account_id = $1', [accountId]);
+        await client.query('DELETE FROM user_avatars WHERE account_id = $1', [accountId]);
+        const { rowCount } = await client.query(
+          'DELETE FROM vault_accounts WHERE id = $1',
+          [accountId],
+        );
+        await client.query('COMMIT');
+        return (rowCount ?? 0) > 0;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+
+    async deleteAvatar(accountId) {
+      await ensureSchema();
+      await pool.query('DELETE FROM user_avatars WHERE account_id = $1', [accountId]);
+    },
+
+    // --- invitations (private five-user deployment) -------------------------
+
+    async createInvite({ codeHash, emailHint, expiresAt }) {
+      await ensureSchema();
+      const { rows } = await pool.query(
+        `INSERT INTO vault_invites (id, code_hash, email_hint, expires_at)
+         VALUES ($1, $2, $3, $4) RETURNING *`,
+        [randomUUID(), codeHash, emailHint ?? null, expiresAt ?? null],
+      );
+      return inviteRowToRecord(rows[0]);
+    },
+
+    async findInviteByHash(codeHash) {
+      await ensureSchema();
+      const { rows } = await pool.query('SELECT * FROM vault_invites WHERE code_hash = $1', [codeHash]);
+      return inviteRowToRecord(rows[0] ?? null);
+    },
+
+    async consumeInvite(inviteId, firebaseUid) {
+      await ensureSchema();
+      const { rowCount } = await pool.query(
+        `UPDATE vault_invites SET used_at = now(), used_by = $2
+          WHERE id = $1 AND used_at IS NULL AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > now())`,
+        [inviteId, firebaseUid],
+      );
+      return (rowCount ?? 0) > 0;
+    },
+
+    async revokeInvite(inviteId) {
+      await ensureSchema();
+      const { rowCount } = await pool.query(
+        'UPDATE vault_invites SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL',
+        [inviteId],
+      );
+      return (rowCount ?? 0) > 0;
+    },
+
+    async listInvites() {
+      await ensureSchema();
+      // Metadata only for the admin surface — never the code or its hash.
+      const { rows } = await pool.query(
+        `SELECT id, email_hint, created_at, expires_at, used_at, used_by, revoked_at
+           FROM vault_invites ORDER BY created_at DESC`,
+      );
+      return rows.map((row) => ({
+        id: row.id,
+        emailHint: row.email_hint ?? null,
+        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+        expiresAt: row.expires_at instanceof Date ? row.expires_at.toISOString() : row.expires_at ?? null,
+        usedAt: row.used_at instanceof Date ? row.used_at.toISOString() : row.used_at ?? null,
+        usedBy: row.used_by ?? null,
+        revokedAt: row.revoked_at instanceof Date ? row.revoked_at.toISOString() : row.revoked_at ?? null,
+      }));
+    },
+
+    // --- account-deletion jobs ----------------------------------------------
+
+    async createDeletionJob({ accountId, firebaseUid }) {
+      await ensureSchema();
+      const { rows } = await pool.query(
+        `INSERT INTO vault_deletion_jobs (id, account_id, firebase_uid, status, created_at, updated_at)
+         VALUES ($1, $2, $3, 'pending', now(), now())
+         ON CONFLICT (account_id) WHERE status IN ('pending', 'running', 'failed', 'vault-deleted')
+         DO NOTHING RETURNING *`,
+        [randomUUID(), accountId, firebaseUid],
+      );
+      if (rows.length > 0) return deletionJobRowToRecord(rows[0]);
+      return this.getActiveDeletionJob(accountId);
+    },
+
+    async getActiveDeletionJob(accountId) {
+      await ensureSchema();
+      const { rows } = await pool.query(
+        `SELECT * FROM vault_deletion_jobs
+          WHERE account_id = $1 AND status IN ('pending', 'running', 'failed', 'vault-deleted')
+          ORDER BY created_at DESC LIMIT 1`,
+        [accountId],
+      );
+      return deletionJobRowToRecord(rows[0] ?? null);
+    },
+
+    async getDeletionJob(id) {
+      await ensureSchema();
+      const { rows } = await pool.query('SELECT * FROM vault_deletion_jobs WHERE id = $1', [id]);
+      return deletionJobRowToRecord(rows[0] ?? null);
+    },
+
+    async getLatestDeletionJob(accountId) {
+      await ensureSchema();
+      const { rows } = await pool.query(
+        'SELECT * FROM vault_deletion_jobs WHERE account_id = $1 ORDER BY created_at DESC LIMIT 1',
+        [accountId],
+      );
+      return deletionJobRowToRecord(rows[0] ?? null);
+    },
+
+    async updateDeletionJob(id, patch) {
+      await ensureSchema();
+      const sets = [];
+      const values = [];
+      for (const [field, column] of [
+        ['status', 'status'],
+        ['step', 'step'],
+        ['attempts', 'attempts'],
+        ['lastError', 'last_error'],
+      ]) {
+        if (Object.prototype.hasOwnProperty.call(patch, field)) {
+          values.push(patch[field]);
+          sets.push(`${column} = $${values.length}`);
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'completedAt')) {
+        values.push(patch.completedAt);
+        sets.push(`completed_at = $${values.length}`);
+      }
+      sets.push('updated_at = now()');
+      values.push(id);
+      const { rows } = await pool.query(
+        `UPDATE vault_deletion_jobs SET ${sets.join(', ')} WHERE id = $${values.length} RETURNING *`,
+        values,
+      );
+      return deletionJobRowToRecord(rows[0] ?? null);
+    },
+
+    async listActionableDeletionJobs() {
+      await ensureSchema();
+      const { rows } = await pool.query(
+        `SELECT * FROM vault_deletion_jobs
+          WHERE status IN ('pending', 'running', 'failed', 'vault-deleted')
+          ORDER BY created_at ASC`,
+      );
+      return rows.map(deletionJobRowToRecord);
+    },
+
+    // --- deployment markers ---------------------------------------------------
+
+    async getMeta(key) {
+      await ensureSchema();
+      const { rows } = await pool.query('SELECT value FROM vault_meta WHERE key = $1', [key]);
+      return rows[0]?.value ?? null;
+    },
+
+    async setMeta(key, value) {
+      await ensureSchema();
+      await pool.query(
+        `INSERT INTO vault_meta (key, value, updated_at) VALUES ($1, $2, now())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+        [key, value],
+      );
+    },
   };
 }
 
@@ -527,5 +985,22 @@ export function createAccountStore(config) {
     listSessions: lazy('listSessions'),
     getAvatar: lazy('getAvatar'),
     upsertAvatar: lazy('upsertAvatar'),
+    countActiveAccounts: lazy('countActiveAccounts'),
+    setAccountStatus: lazy('setAccountStatus'),
+    deleteAccount: lazy('deleteAccount'),
+    deleteAvatar: lazy('deleteAvatar'),
+    createInvite: lazy('createInvite'),
+    findInviteByHash: lazy('findInviteByHash'),
+    consumeInvite: lazy('consumeInvite'),
+    revokeInvite: lazy('revokeInvite'),
+    listInvites: lazy('listInvites'),
+    createDeletionJob: lazy('createDeletionJob'),
+    getActiveDeletionJob: lazy('getActiveDeletionJob'),
+    getDeletionJob: lazy('getDeletionJob'),
+    getLatestDeletionJob: lazy('getLatestDeletionJob'),
+    updateDeletionJob: lazy('updateDeletionJob'),
+    listActionableDeletionJobs: lazy('listActionableDeletionJobs'),
+    getMeta: lazy('getMeta'),
+    setMeta: lazy('setMeta'),
   };
 }

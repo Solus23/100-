@@ -43,7 +43,8 @@ import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { logger, errorContext } from '../lib/logger.js';
 import { HttpError, badRequest, notFound } from '../lib/errors.js';
-import { createMemoryKeyBackupStore } from '../store/KeyBackupStore.js';
+import { createMemoryKeyBackupStore, keyBackupOwnerOf, LEGACY_OWNER } from '../store/KeyBackupStore.js';
+import { ownerIdOf } from '../middleware/sessionAuth.js';
 
 const log = logger.child({ mod: 'key-backup' });
 
@@ -70,17 +71,21 @@ export const MAX_KEY_BACKUP_BYTES = 64 * 1024;
  */
 export function parseKeyBackupCaption(caption) {
   if (typeof caption !== 'string' || !caption.startsWith(KEY_BACKUP_TAG)) return null;
-  const [, version, createdAt, sha256] = caption.split('|');
+  const [, version, createdAt, sha256, ownerSegment] = caption.split('|');
   return {
     version: version ?? '',
     createdAt: createdAt ?? '',
     sha256: sha256 ?? '',
+    owner:
+      typeof ownerSegment === 'string' && ownerSegment.startsWith('o=') && ownerSegment.length > 2
+        ? ownerSegment.slice(2)
+        : LEGACY_OWNER,
   };
 }
 
 /** Builds the caption written when a key backup is uploaded. */
-export function buildKeyBackupCaption({ createdAt, sha256 }) {
-  return `${KEY_BACKUP_TAG}|${KEY_BACKUP_VERSION}|${createdAt}|${sha256}`;
+export function buildKeyBackupCaption({ createdAt, sha256, ownerId = LEGACY_OWNER }) {
+  return `${KEY_BACKUP_TAG}|${KEY_BACKUP_VERSION}|${createdAt}|${sha256}|o=${ownerId}`;
 }
 
 export function createKeyBackupRouter({
@@ -179,7 +184,11 @@ export function createKeyBackupRouter({
           fileName: KEY_BACKUP_FILE_NAME,
           size: blob.size,
           mimeType: 'application/octet-stream',
-          caption: buildKeyBackupCaption({ createdAt, sha256 }),
+          caption: buildKeyBackupCaption({
+            createdAt,
+            sha256,
+            ownerId: keyBackupOwnerOf(ownerIdOf(req)),
+          }),
           // Always the primary channel: restore must work when every other
           // setting is gone, so it must not depend on category routing.
           channelRef: await gateway.primaryChannel(),
@@ -194,7 +203,12 @@ export function createKeyBackupRouter({
 
       // Authoritative write: transactional rotation (current -> previous)
       // in the dedicated vault_key_backup record.
-      const { record, rotated } = await keyBackupStore.put(bytes, sha256, telegramMessageId);
+      const { record, rotated } = await keyBackupStore.put(
+        bytes,
+        sha256,
+        telegramMessageId,
+        keyBackupOwnerOf(ownerIdOf(req)),
+      );
 
       log.info('master-key backup stored', {
         recordVersion: record.version,
@@ -232,11 +246,14 @@ export function createKeyBackupRouter({
    * the dedicated backend record first, then the Telegram channel scan
    * (which also covers envelopes uploaded before the record existed).
    */
-  const resolveSlot = async (slot) => {
+  const resolveSlot = async (slot, ownerId) => {
+    const ownerSegment = keyBackupOwnerOf(ownerId);
     const fromStore =
-      slot === 'previous' ? await keyBackupStore.getPrevious() : await keyBackupStore.getCurrent();
+      slot === 'previous'
+        ? await keyBackupStore.getPrevious(ownerSegment)
+        : await keyBackupStore.getCurrent(ownerSegment);
     if (fromStore) return { source: 'database', record: fromStore };
-    const candidates = await findKeyBackups(gateway);
+    const candidates = await findKeyBackups(gateway, { ownerId: ownerSegment });
     const found = slot === 'previous' ? candidates[1] : candidates[0];
     return found ? { source: 'telegram', candidate: found } : null;
   };
@@ -274,7 +291,7 @@ export function createKeyBackupRouter({
    */
   const handleMetadata = (slot, notFoundMessage) => async (req, res, next) => {
     try {
-      const resolved = await resolveSlot(slot);
+      const resolved = await resolveSlot(slot, ownerIdOf(req));
       if (!resolved) throw notFound(notFoundMessage, { code: 'NO_KEY_BACKUP' });
       res.json({
         ok: true,
@@ -295,7 +312,7 @@ export function createKeyBackupRouter({
    */
   const serveBlob = (slot, notFoundMessage) => async (req, res, next) => {
     try {
-      const resolved = await resolveSlot(slot);
+      const resolved = await resolveSlot(slot, ownerIdOf(req));
       if (!resolved) {
         throw notFound(notFoundMessage, { code: 'NO_KEY_BACKUP' });
       }
@@ -352,7 +369,7 @@ export function createKeyBackupRouter({
  *
  * @returns {Promise<Array<{ messageId: number, size: number, version: string, createdAt: string, sha256: string }>>}
  */
-async function findKeyBackups(gateway, { limit = 200 } = {}) {
+async function findKeyBackups(gateway, { limit = 200, ownerId = LEGACY_OWNER } = {}) {
   const messages = await gateway.recentMessages(limit);
   const candidates = [];
 
@@ -360,6 +377,7 @@ async function findKeyBackups(gateway, { limit = 200 } = {}) {
     if (!message?.message) continue;
     const parsed = parseKeyBackupCaption(message.message);
     if (!parsed) continue;
+    if ((parsed.owner ?? LEGACY_OWNER) !== ownerId) continue;
     const document = message.document ?? message.media?.document;
     if (!document) continue;
 
@@ -369,6 +387,7 @@ async function findKeyBackups(gateway, { limit = 200 } = {}) {
       version: parsed.version,
       createdAt: parsed.createdAt,
       sha256: parsed.sha256,
+      owner: parsed.owner,
     });
   }
 

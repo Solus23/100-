@@ -29,6 +29,23 @@ const log = logger.child({ mod: 'postgres' });
 const TABLE = 'vault_items';
 
 /**
+ * Ownership scope fragment for WHERE clauses.
+ *
+ * `ownerId` is the authenticated account's id (string), null for the
+ * transitional legacy-secret pool (`owner_id IS NULL`), or undefined for
+ * unscoped system/internal queries. Routes always pass an explicit scope
+ * (string or null); only internal jobs (deletion worker, claim) omit it.
+ * Pushes the parameter into `values` and returns the SQL fragment, with
+ * the placeholder numbered $values.length at call time (1-based).
+ */
+function ownerPredicate(ownerId, values) {
+  if (ownerId === undefined) return '';
+  if (ownerId === null) return 'owner_id IS NULL';
+  values.push(ownerId);
+  return `owner_id = $${values.length}`;
+}
+
+/**
  * The schema.
  *
  * Idempotent by construction: `IF NOT EXISTS` everywhere; the table is
@@ -84,6 +101,8 @@ CREATE TABLE IF NOT EXISTS vault_tombstones (
   id         uuid PRIMARY KEY,
   deleted_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE vault_tombstones ADD COLUMN IF NOT EXISTS owner_id text;
+CREATE INDEX IF NOT EXISTS idx_vault_tombstones_owner ON vault_tombstones (owner_id, deleted_at);
 CREATE INDEX IF NOT EXISTS idx_vault_items_category   ON ${TABLE} (category);
 CREATE INDEX IF NOT EXISTS idx_vault_items_folder_id  ON ${TABLE} (folder_id);
 CREATE INDEX IF NOT EXISTS idx_vault_items_created_at ON ${TABLE} (created_at DESC);
@@ -139,6 +158,8 @@ CREATE INDEX IF NOT EXISTS idx_media_processing_jobs_status ON media_processing_
 -- the RLS flag, which is safe on plain PostgreSQL too.)
 ALTER TABLE ${TABLE} ENABLE ROW LEVEL SECURITY;
 ALTER TABLE vault_tombstones ENABLE ROW LEVEL SECURITY;
+ALTER TABLE vault_item_variants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE media_processing_jobs ENABLE ROW LEVEL SECURITY;
 `;
 
 /** Column order used by inserts, so values and placeholders cannot drift. */
@@ -157,6 +178,7 @@ const INSERT_COLUMNS = [
   'content_sha256',
   'part_index',
   'total_parts',
+  'owner_id',
 ];
 
 /** Columns PATCH /items/:id is allowed to touch. */
@@ -255,7 +277,7 @@ export class PostgresVaultStore {
     };
   }
 
-  async list({ category, folderId, tag, limit, offset, trashed = false } = {}) {
+  async list({ category, folderId, tag, limit, offset, trashed = false, ownerId } = {}) {
     await this.migrate();
     const where = [];
     const values = [];
@@ -264,6 +286,11 @@ export class PostgresVaultStore {
     // items the user believes they deleted, and the trash must not be polluted
     // by live items.
     where.push(trashed ? 'is_trashed = true' : 'is_trashed = false');
+
+    // Ownership scope: a session sees only its own rows; the legacy-secret
+    // pool sees only unowned rows. Undefined = unscoped (internal only).
+    const ownerSql = ownerPredicate(ownerId, values);
+    if (ownerSql) where.push(ownerSql);
 
     // Every predicate pushes its parameter first, so the placeholder index is
     // always just `values.length` and the list can be built in one pass.
@@ -322,12 +349,14 @@ export class PostgresVaultStore {
    * @param {boolean} trashed
    * @returns {Promise<object | null>} the updated row, or null when not found
    */
-  async setTrashed(id, trashed) {
+  async setTrashed(id, trashed, ownerId) {
     await this.migrate();
+    const values = [id, Boolean(trashed)];
+    const ownerSql = ownerPredicate(ownerId, values);
     try {
       const { rows } = await this.pool.query(
-        `UPDATE ${TABLE} SET is_trashed = $2, updated_at = now() WHERE id = $1 RETURNING *`,
-        [id, Boolean(trashed)],
+        `UPDATE ${TABLE} SET is_trashed = $2, updated_at = now() WHERE id = $1${ownerSql ? ` AND ${ownerSql}` : ''} RETURNING *`,
+        values,
       );
       return this.toWire(rows[0]);
     } catch (error) {
@@ -344,15 +373,18 @@ export class PostgresVaultStore {
    *
    * @param {number} olderThanDays
    */
-  async listExpiredTrash(olderThanDays = 30) {
+  async listExpiredTrash(olderThanDays = 30, ownerId) {
     await this.migrate();
+    const values = [String(Math.max(0, Math.floor(olderThanDays)))];
+    const ownerSql = ownerPredicate(ownerId, values);
     try {
       const { rows } = await this.pool.query(
         `SELECT * FROM ${TABLE}
           WHERE is_trashed = true
-            AND updated_at < now() - ($1 || ' days')::interval
+            AND updated_at < now() - ($1 || ' days')::interval${ownerSql ? `
+            AND ${ownerSql}` : ''}
           ORDER BY updated_at ASC`,
-        [String(Math.max(0, Math.floor(olderThanDays)))],
+        values,
       );
       return rows.map((row) => this.toWire(row));
     } catch (error) {
@@ -360,10 +392,15 @@ export class PostgresVaultStore {
     }
   }
 
-  async getById(id) {
+  async getById(id, ownerId) {
     await this.migrate();
+    const values = [id];
+    const ownerSql = ownerPredicate(ownerId, values);
     try {
-      const { rows } = await this.pool.query(`SELECT * FROM ${TABLE} WHERE id = $1 LIMIT 1`, [id]);
+      const { rows } = await this.pool.query(
+        `SELECT * FROM ${TABLE} WHERE id = $1${ownerSql ? ` AND ${ownerSql}` : ''} LIMIT 1`,
+        values,
+      );
       return this.toWire(rows[0]);
     } catch (error) {
       throw this.translate(error, 'getById');
@@ -376,8 +413,12 @@ export class PostgresVaultStore {
    * The stream route uses this to answer with the real mime type so ExoPlayer
    * can pick a decoder; a missing row is not fatal there.
    */
-  async getByTelegramMessageId(messageId, channelId) {
+  async getByTelegramMessageId(messageId, channelId, ownerId) {
     await this.migrate();
+    // The owner predicate pushes its placeholder after $1/$2, so it is
+    // appended to the same values array the queries already use.
+    const primaryValues = [messageId, channelId ?? null];
+    const ownerSql = ownerPredicate(ownerId, primaryValues);
     try {
       // Payload ids win over thumbnail ids (the stream route used to miss
       // thumbnails entirely in this store), and an exact channel match wins
@@ -385,19 +426,23 @@ export class PostgresVaultStore {
       const { rows } = await this.pool.query(
         `SELECT * FROM ${TABLE}
           WHERE (tg_message_id = $1 OR thumb_message_id = $1)
-            AND ($2::text IS NULL OR channel_id = $2)
+            AND ($2::text IS NULL OR channel_id = $2)${ownerSql ? `
+            AND ${ownerSql}` : ''}
           ORDER BY (tg_message_id = $1) DESC, created_at DESC
           LIMIT 1`,
-        [messageId, channelId ?? null],
+        primaryValues,
       );
       if (rows.length > 0) return this.toWire(rows[0]);
       if (channelId) {
+        const fallbackValues = [messageId];
+        const fallbackOwnerSql = ownerPredicate(ownerId, fallbackValues);
         const { rows: fallback } = await this.pool.query(
           `SELECT * FROM ${TABLE}
-            WHERE (tg_message_id = $1 OR thumb_message_id = $1)
+            WHERE (tg_message_id = $1 OR thumb_message_id = $1)${fallbackOwnerSql ? `
+              AND ${fallbackOwnerSql}` : ''}
             ORDER BY (tg_message_id = $1) DESC, created_at DESC
             LIMIT 1`,
-          [messageId],
+          fallbackValues,
         );
         return this.toWire(fallback[0]);
       }
@@ -414,28 +459,37 @@ export class PostgresVaultStore {
    * entry beyond the first `limit` of its own side cannot belong to the
    * merged first page, so slicing after the merge is exact.
    */
-  async listChanges({ afterUpdatedAt = null, afterId = '', limit = 500 } = {}) {
+  async listChanges({ afterUpdatedAt = null, afterId = '', limit = 500, ownerId } = {}) {
     await this.migrate();
     const afterIso = afterUpdatedAt ?? '1970-01-01T00:00:00.000Z';
     const cursorId = afterId ?? '';
     const capped = Number.isInteger(limit) && limit > 0 ? limit : 500;
     try {
+      // Owner predicate is pushed before the LIMIT parameter, so each
+      // query's placeholders stay sequential in its own values array.
+      const itemValues = [afterIso];
+      if (cursorId !== '') itemValues.push(cursorId);
+      const itemOwnerSql = ownerPredicate(ownerId, itemValues);
+      itemValues.push(capped);
       const itemSql =
         cursorId === ''
-          ? `SELECT * FROM ${TABLE} WHERE updated_at >= $1::timestamptz
-             ORDER BY updated_at ASC, id ASC LIMIT $2`
-          : `SELECT * FROM ${TABLE} WHERE (updated_at, id) > ($1::timestamptz, $2::uuid)
-             ORDER BY updated_at ASC, id ASC LIMIT $3`;
-      const itemValues = cursorId === '' ? [afterIso, capped] : [afterIso, cursorId, capped];
+          ? `SELECT * FROM ${TABLE} WHERE updated_at >= $1::timestamptz${itemOwnerSql ? ` AND ${itemOwnerSql}` : ''}
+             ORDER BY updated_at ASC, id ASC LIMIT $${itemValues.length}`
+          : `SELECT * FROM ${TABLE} WHERE (updated_at, id) > ($1::timestamptz, $2::uuid)${itemOwnerSql ? ` AND ${itemOwnerSql}` : ''}
+             ORDER BY updated_at ASC, id ASC LIMIT $${itemValues.length}`;
       const { rows: itemRows } = await this.pool.query(itemSql, itemValues);
 
+      const tombValues = [afterIso];
+      if (cursorId !== '') tombValues.push(cursorId);
+      const tombOwnerSql = ownerPredicate(ownerId, tombValues);
+      tombValues.push(capped);
       const tombSql =
         cursorId === ''
-          ? `SELECT * FROM vault_tombstones WHERE deleted_at >= $1::timestamptz
-             ORDER BY deleted_at ASC, id ASC LIMIT $2`
-          : `SELECT * FROM vault_tombstones WHERE (deleted_at, id) > ($1::timestamptz, $2::uuid)
-             ORDER BY deleted_at ASC, id ASC LIMIT $3`;
-      const { rows: tombRows } = await this.pool.query(tombSql, itemValues);
+          ? `SELECT * FROM vault_tombstones WHERE deleted_at >= $1::timestamptz${tombOwnerSql ? ` AND ${tombOwnerSql}` : ''}
+             ORDER BY deleted_at ASC, id ASC LIMIT $${tombValues.length}`
+          : `SELECT * FROM vault_tombstones WHERE (deleted_at, id) > ($1::timestamptz, $2::uuid)${tombOwnerSql ? ` AND ${tombOwnerSql}` : ''}
+             ORDER BY deleted_at ASC, id ASC LIMIT $${tombValues.length}`;
+      const { rows: tombRows } = await this.pool.query(tombSql, tombValues);
 
       const entries = itemRows.map((row) => {
         const wire = this.toWire(row);
@@ -504,7 +558,7 @@ export class PostgresVaultStore {
     }
   }
 
-  async update(id, patch) {
+  async update(id, patch, ownerId) {
     await this.migrate();
     const assignments = [];
     const values = [];
@@ -515,14 +569,16 @@ export class PostgresVaultStore {
       assignments.push(`${column} = $${values.length}`);
     }
     if (assignments.length === 0) {
-      return this.getById(id);
+      return this.getById(id, ownerId);
     }
     assignments.push('updated_at = now()');
 
     values.push(id);
+    const idParam = values.length;
+    const ownerSql = ownerPredicate(ownerId, values);
     const sql =
       `UPDATE ${TABLE} SET ${assignments.join(', ')} ` +
-      `WHERE id = $${values.length} RETURNING *`;
+      `WHERE id = $${idParam}${ownerSql ? ` AND ${ownerSql}` : ''} RETURNING *`;
 
     try {
       const { rows } = await this.pool.query(sql, values);
@@ -534,21 +590,24 @@ export class PostgresVaultStore {
     }
   }
 
-  async remove(id) {
+  async remove(id, ownerId) {
     await this.migrate();
+    const values = [id];
+    const ownerSql = ownerPredicate(ownerId, values);
     try {
       const { rows } = await this.pool.query(
-        `DELETE FROM ${TABLE} WHERE id = $1 RETURNING *`,
-        [id],
+        `DELETE FROM ${TABLE} WHERE id = $1${ownerSql ? ` AND ${ownerSql}` : ''} RETURNING *`,
+        values,
       );
       if (rows.length === 0) throw notFound(`No vault item with id ${id}`);
-      // Tombstone for the incremental sync feed. Recorded after the delete
-      // commits; a crash in between loses only this sync hint (reconcile
-      // still converges the client), never the deletion itself.
+      // Tombstone for the incremental sync feed, tagged with the row's
+      // owner so other accounts' feeds never see the deletion. Recorded
+      // after the delete commits; a crash in between loses only this sync
+      // hint (reconcile still converges the client), never the deletion.
       await this.pool.query(
-        `INSERT INTO vault_tombstones (id, deleted_at) VALUES ($1, now())
-         ON CONFLICT (id) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
-        [id],
+        `INSERT INTO vault_tombstones (id, deleted_at, owner_id) VALUES ($1, now(), $2)
+         ON CONFLICT (id) DO UPDATE SET deleted_at = EXCLUDED.deleted_at, owner_id = EXCLUDED.owner_id`,
+        [id, rows[0].owner_id ?? null],
       );
       return this.toWire(rows[0]);
     } catch (error) {
@@ -557,8 +616,10 @@ export class PostgresVaultStore {
     }
   }
 
-  async stats() {
+  async stats(ownerId) {
     await this.migrate();
+    const values = [];
+    const ownerSql = ownerPredicate(ownerId, values);
     try {
       // Canonical shape shared by every store: live counts only, trashed
       // reported separately. `bytes` is kept as an alias of totalBytes for
@@ -566,11 +627,14 @@ export class PostgresVaultStore {
       const { rows } = await this.pool.query(
         `SELECT COUNT(*) FILTER (WHERE NOT is_trashed)::int AS items, ` +
           `COALESCE(SUM(size_bytes) FILTER (WHERE NOT is_trashed), 0)::bigint AS bytes, ` +
-          `COUNT(*) FILTER (WHERE is_trashed)::int AS trashed FROM ${TABLE}`,
+          `COUNT(*) FILTER (WHERE is_trashed)::int AS trashed FROM ${TABLE}` +
+          (ownerSql ? ` WHERE ${ownerSql}` : ''),
+        values,
       );
       const { rows: categoryRows } = await this.pool.query(
         `SELECT category, COUNT(*)::int AS count FROM ${TABLE} ` +
-          `WHERE NOT is_trashed GROUP BY category`,
+          `WHERE NOT is_trashed${ownerSql ? ` AND ${ownerSql}` : ''} GROUP BY category`,
+        values,
       );
       const row = rows[0] ?? {};
       const byCategory = Object.fromEntries(
@@ -589,6 +653,38 @@ export class PostgresVaultStore {
       };
     } catch (error) {
       throw this.translate(error, 'stats');
+    }
+  }
+
+  /**
+   * Assigns every still-unowned (legacy-pool) row to `accountId`.
+   * Used once, when the first account is created on a deployment whose
+   * data predates ownership. Returns the number of rows claimed.
+   */
+  async claimUnownedItems(accountId) {
+    await this.migrate();
+    try {
+      const { rowCount } = await this.pool.query(
+        `UPDATE ${TABLE} SET owner_id = $1 WHERE owner_id IS NULL`,
+        [accountId],
+      );
+      return rowCount ?? 0;
+    } catch (error) {
+      throw this.translate(error, 'claimUnownedItems');
+    }
+  }
+
+  /** Every row owned by `ownerId`, trashed or not (deletion worker). */
+  async listAllByOwner(ownerId) {
+    await this.migrate();
+    try {
+      const { rows } = await this.pool.query(
+        `SELECT * FROM ${TABLE} WHERE owner_id = $1 ORDER BY created_at ASC, id ASC`,
+        [ownerId],
+      );
+      return rows.map((row) => this.toWire(row));
+    } catch (error) {
+      throw this.translate(error, 'listAllByOwner');
     }
   }
 

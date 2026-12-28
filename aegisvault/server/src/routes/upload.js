@@ -31,6 +31,7 @@ import {
   normaliseSizeBytes,
   normaliseTags,
 } from '../lib/validation.js';
+import { ownerIdOf } from '../middleware/sessionAuth.js';
 
 const log = logger.child({ mod: 'upload' });
 
@@ -143,7 +144,7 @@ export function createUploadRouter({ uploadService, config, tempStorage }) {
         content_sha256: normaliseContentSha256(req.body.content_sha256),
       };
 
-      const item = await uploadService.processUpload({ file, thumb, fields });
+      const item = await uploadService.processUpload({ file, thumb, fields, ownerId: ownerIdOf(req) });
       log.info('upload accepted', { id: item.id, bytes: item.size_bytes });
 
       // Free the ephemeral disk *before* answering: on Render the 1-2 GB of

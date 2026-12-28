@@ -89,4 +89,22 @@ interface AuthProvider {
      */
     suspend fun changePassword(currentPassword: String, newPassword: String): AuthResult =
         AuthResult.Error("Password change isn't available right now.")
+
+    /**
+     * Recent-login reauthentication for sensitive operations (permanent
+     * account deletion). [password] is required by password providers and
+     * ignored by Google (which shows its own account picker; [context]
+     * must be an Activity then). Default: unsupported with safe copy.
+     */
+    suspend fun reauthenticate(context: Context, password: String?): AuthResult =
+        AuthResult.Error("Reauthentication isn't available right now.")
+
+    /**
+     * Permanently deletes the Firebase user. Only called from the account
+     * deletion flow after a fresh reauthentication, once the bridge has
+     * confirmed the vault-side data is gone (or will finish without it).
+     * Default: unsupported with safe copy.
+     */
+    suspend fun deleteCurrentUser(): AuthResult =
+        AuthResult.Error("Account deletion isn't available right now.")
 }

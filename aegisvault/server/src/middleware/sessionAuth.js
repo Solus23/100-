@@ -17,7 +17,16 @@
  */
 import { createAuthMiddleware } from './auth.js';
 import { safeEqual } from '../lib/crypto-utils.js';
-import { unauthorized } from '../lib/errors.js';
+import { unauthorized, forbidden } from '../lib/errors.js';
+
+/**
+ * The authenticated account's id for ownership scoping, or null for the
+ * transitional legacy-secret pool (pre-ownership rows). Routes pass this
+ * to every store call so a session can only ever touch its own rows.
+ */
+export function ownerIdOf(req) {
+  return req?.account?.id ?? null;
+}
 
 function bearerToken(req) {
   const header = req.get('authorization') ?? '';
@@ -44,6 +53,13 @@ export function createVaultAuthMiddleware({ config, sessionService }) {
         try {
           const auth = await sessionService.authenticateAccessToken(token);
           if (auth) {
+            // Deletion in progress: the session may still read its own
+            // /auth/* status, but no vault operation runs any more.
+            if (auth.account.status === 'pending-deletion') {
+              return next(
+                forbidden('This account is being deleted', { code: 'ACCOUNT_PENDING_DELETION' }),
+              );
+            }
             req.account = auth.account;
             req.session = auth.session;
             req.vaultAuthenticated = true;
@@ -65,6 +81,11 @@ export function createVaultAuthMiddleware({ config, sessionService }) {
       if (!auth) {
         res.set('WWW-Authenticate', 'Bearer realm="aegisvault"');
         return next(unauthorized('Invalid or expired session token'));
+      }
+      if (auth.account.status === 'pending-deletion') {
+        return next(
+          forbidden('This account is being deleted', { code: 'ACCOUNT_PENDING_DELETION' }),
+        );
       }
       req.account = auth.account;
       req.session = auth.session;

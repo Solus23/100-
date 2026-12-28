@@ -82,6 +82,35 @@ data class ExchangeSessionRequest(
     /** Verified Firebase ID token — the ONLY credential the bridge accepts here. */
     @SerializedName("idToken") val idToken: String,
     @SerializedName("deviceLabel") val deviceLabel: String? = null,
+    /**
+     * Single-use invitation code (private five-user deployment). Sent only
+     * when the bridge answered INVITE_REQUIRED for this new account; the
+     * bridge hashes and consumes it server-side. Never persisted here.
+     */
+    @SerializedName("inviteCode") val inviteCode: String? = null,
+)
+
+/** `POST /auth/delete-account` body: typed confirmation + fresh Firebase ID token. */
+data class BeginDeletionRequest(
+    @SerializedName("confirm") val confirm: String,
+    @SerializedName("idToken") val idToken: String,
+)
+
+/** One deletion-job snapshot as the bridge reports it (no secrets, ever). */
+data class DeletionJobDto(
+    @SerializedName("id") val id: String = "",
+    @SerializedName("status") val status: String = "",
+    @SerializedName("step") val step: String? = null,
+    @SerializedName("attempts") val attempts: Int = 0,
+    @SerializedName("lastError") val lastError: String? = null,
+    @SerializedName("createdAt") val createdAt: String? = null,
+    @SerializedName("updatedAt") val updatedAt: String? = null,
+    @SerializedName("completedAt") val completedAt: String? = null,
+)
+
+/** Deletion endpoint payload: { deletion } (job may be null when none exists). */
+data class DeletionResponse(
+    @SerializedName("deletion") val deletion: DeletionJobDto? = null,
 )
 
 data class RefreshSessionRequest(

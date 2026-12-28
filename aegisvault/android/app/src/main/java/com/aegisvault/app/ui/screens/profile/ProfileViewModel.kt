@@ -11,7 +11,7 @@ import com.aegisvault.app.core.network.ApiResult
 import com.aegisvault.app.di.AppContainer
 import com.aegisvault.app.domain.backup.isNoBackup
 import com.aegisvault.app.domain.model.VaultCategory
-import com.aegisvault.app.ui.screens.applock.AppLockDialogMode
+
 import com.aegisvault.app.ui.screens.profile.ProfileAnalytics.AnalyticsRange
 import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
@@ -64,26 +64,20 @@ class ProfileViewModel(private val container: AppContainer) : ViewModel() {
         val accentColorArgb: Int = 0,
         /** Human-readable master-key recovery status; null until checked. */
         val recoveryStatus: String? = null,
-        /** App Lock (separate optional entry gate) state, mirrored for the UI. */
-        val appLockConfigured: Boolean = false,
-        val appLockInviteShown: Boolean = false,
-        val appLockBiometricFingerprint: Boolean = false,
-        val appLockBiometricFace: Boolean = false,
-        val appLockTimeoutSeconds: Int = 30,
-        /** Session-only dismissal of the non-intrusive Profile reminder. */
-        val appLockReminderDismissed: Boolean = false,
-        /** Non-null while the App Lock setup/manage dialog is open. */
-        val appLockDialogMode: AppLockDialogMode? = null,
+        /** Unified vault auto-lock grace (seconds; -1 = never). */
+        val vaultAutoLockTimeoutSeconds: Int = 30,
+        // Permanent account deletion, mirrored from the auth layer.
+        val deletionConfirm: String = "",
+        val deletionPassword: String = "",
+        val deletionBusy: Boolean = false,
+        val deletionNotice: String? = null,
+        val deletionError: String? = null,
+        val deletionComplete: Boolean = false,
         val nameBusy: Boolean = false,
         val passwordBusy: Boolean = false,
         val actionMessage: String? = null,
         val actionError: String? = null,
-    ) {
-        /** True while the gentle Profile reminder should show (invited via the
-         * one-time sheet, not set up yet, not dismissed this session). */
-        val appLockReminderVisible: Boolean
-            get() = !appLockConfigured && appLockInviteShown && !appLockReminderDismissed
-    }
+    )
 
     private val _state = MutableStateFlow(
         UiState(
@@ -92,11 +86,7 @@ class ProfileViewModel(private val container: AppContainer) : ViewModel() {
             range = ProfileAnalytics.rangeFromName(container.settings.state.value.analyticsRange),
             biometricEnabled = container.settings.state.value.biometricUnlock,
             accentColorArgb = container.settings.state.value.accentColorArgb,
-            appLockConfigured = container.settings.state.value.appLockConfigured,
-            appLockInviteShown = container.settings.state.value.appLockInviteShown,
-            appLockBiometricFingerprint = container.settings.state.value.appLockBiometricFingerprint,
-            appLockBiometricFace = container.settings.state.value.appLockBiometricFace,
-            appLockTimeoutSeconds = container.settings.state.value.appLockTimeoutSeconds,
+            vaultAutoLockTimeoutSeconds = container.settings.state.value.vaultAutoLockTimeoutSeconds,
         ),
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -112,7 +102,17 @@ class ProfileViewModel(private val container: AppContainer) : ViewModel() {
         }
         viewModelScope.launch {
             container.authViewModel.state.collect { auth ->
-                _state.update { it.copy(user = auth.user, isMock = auth.isMock) }
+                _state.update {
+                    it.copy(
+                        user = auth.user, isMock = auth.isMock,
+                        deletionConfirm = auth.deletionConfirm,
+                        deletionPassword = auth.deletionPassword,
+                        deletionBusy = auth.deletionBusy,
+                        deletionNotice = auth.deletionNotice,
+                        deletionError = auth.deletionError,
+                        deletionComplete = auth.deletionComplete,
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -121,11 +121,7 @@ class ProfileViewModel(private val container: AppContainer) : ViewModel() {
                     it.copy(
                         biometricEnabled = settings.biometricUnlock,
                         accentColorArgb = settings.accentColorArgb,
-                        appLockConfigured = settings.appLockConfigured,
-                        appLockInviteShown = settings.appLockInviteShown,
-                        appLockBiometricFingerprint = settings.appLockBiometricFingerprint,
-                        appLockBiometricFace = settings.appLockBiometricFace,
-                        appLockTimeoutSeconds = settings.appLockTimeoutSeconds,
+                        vaultAutoLockTimeoutSeconds = settings.vaultAutoLockTimeoutSeconds,
                     )
                 }
             }
@@ -136,26 +132,23 @@ class ProfileViewModel(private val container: AppContainer) : ViewModel() {
         loadRecoveryStatus()
     }
 
-    // --- App Lock -----------------------------------------------------------
+    // --- Vault security ----------------------------------------------------
 
-    /** Opens the first-time setup wizard (from the reminder or the row). */
-    fun openAppLockSetup() {
-        _state.update { it.copy(appLockDialogMode = AppLockDialogMode.SETUP) }
+    /** Sets the unified vault auto-lock grace (seconds; -1 = never). */
+    fun setVaultAutoLockTimeout(seconds: Int) {
+        container.settings.setVaultAutoLockTimeoutSeconds(seconds)
     }
 
-    /** Opens the manage wizard for an already-configured App Lock. */
-    fun openAppLockManage() {
-        _state.update { it.copy(appLockDialogMode = AppLockDialogMode.MANAGE) }
-    }
+    // --- Permanent account deletion (delegates to the auth layer) ----------
 
-    fun dismissAppLockDialog() {
-        _state.update { it.copy(appLockDialogMode = null) }
-    }
+    fun onDeletionConfirmChange(value: String) = container.authViewModel.onDeletionConfirmChange(value)
 
-    /** Hides the Profile reminder for this session only (setup stays one tap away). */
-    fun dismissAppLockReminder() {
-        _state.update { it.copy(appLockReminderDismissed = true) }
-    }
+    fun onDeletionPasswordChange(value: String) = container.authViewModel.onDeletionPasswordChange(value)
+
+    fun requestDeletion(context: android.content.Context) =
+        container.authViewModel.beginAccountDeletion(context)
+
+    fun resetDeletionDialog() = container.authViewModel.resetDeletionDialog()
 
     // --- analytics ---------------------------------------------------------
 
@@ -307,6 +300,7 @@ class ProfileViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setBiometric(enabled: Boolean) {
         container.settings.setBiometricUnlock(enabled)
+        if (!enabled) container.keyStore.clearBiometricWrapped()
     }
 
     /** Sets (0 clears) the accent-color override; applies app-wide at once. */
