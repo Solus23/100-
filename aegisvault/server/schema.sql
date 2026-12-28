@@ -164,6 +164,19 @@ revoke all on public.vault_items from anon;
 revoke all on public.vault_items from authenticated;
 grant all on public.vault_items to service_role;
 
+-- Adaptive-streaming metadata tables (created above): same lockdown. The
+-- bridge also enables RLS itself on boot; these statements cover a
+-- database provisioned from this file alone.
+alter table public.vault_item_variants enable row level security;
+alter table public.media_processing_jobs enable row level security;
+
+revoke all on public.vault_item_variants from anon;
+revoke all on public.vault_item_variants from authenticated;
+grant all on public.vault_item_variants to service_role;
+revoke all on public.media_processing_jobs from anon;
+revoke all on public.media_processing_jobs from authenticated;
+grant all on public.media_processing_jobs to service_role;
+
 -- Account/session/key-backup tables are created by the bridge stores on
 -- boot; lock them down the same way (guarded, so this file also runs on
 -- the pair-store deployment that has no vault_accounts table). Canonical

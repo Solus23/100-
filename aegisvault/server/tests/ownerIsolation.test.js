@@ -288,3 +288,80 @@ test('cross-account reads, patches, streams and deletes are refused', async () =
     await close();
   }
 });
+
+test('folders, trash restore/purge, avatar and recovery envelope stay account-scoped', async () => {
+  const { app, client } = buildApp({}, {
+    accountStore: createMemoryAccountStore(),
+    idTokenVerifier: fakeVerifier(),
+  });
+  const { baseUrl, close } = await listen(app);
+  try {
+    const ada = await exchange(baseUrl, 'token-ada');
+    const grace = await exchange(baseUrl, 'token-grace');
+    const adaToken = ada.accessToken;
+    const graceToken = grace.accessToken;
+
+    const adaItem = await uploadAs(baseUrl, adaToken, 'ADA-FOLDER-TEST');
+
+    // Folder moves are mutations like any other: Grace cannot file Ada's
+    // item into her folders (404, and Ada's folder_id is untouched).
+    assert.equal(
+      (await call(baseUrl, `/items/${adaItem.id}`, { method: 'PATCH', token: graceToken, body: { folder_id: 'grace-folder' } })).status,
+      404,
+    );
+    // Restore is equally owner-bound.
+    assert.equal(
+      (await call(baseUrl, `/items/${adaItem.id}/restore`, { method: 'POST', token: graceToken })).status,
+      404,
+    );
+    const afterAttacks = await call(baseUrl, `/items/${adaItem.id}`, { token: adaToken });
+    assert.equal(afterAttacks.status, 200);
+    assert.equal(afterAttacks.body.item.folder_id ?? null, null);
+    assert.equal(afterAttacks.body.item.is_trashed, false);
+
+    // Ada trashes her item; Grace's purge (even forced, with her own
+    // dry-run count of zero) must not touch it.
+    assert.equal((await call(baseUrl, `/items/${adaItem.id}/trash`, { method: 'POST', token: adaToken })).status, 200);
+    const graceDryRun = await call(baseUrl, '/items/trash/purge?dryRun=1&force=1', { method: 'POST', token: graceToken });
+    assert.equal(graceDryRun.status, 200, JSON.stringify(graceDryRun.body));
+    assert.equal(graceDryRun.body.count, 0);
+    const gracePurge = await call(baseUrl, '/items/trash/purge?force=1', { method: 'POST', token: graceToken });
+    assert.equal(gracePurge.status, 200);
+    assert.equal(gracePurge.body.purged, 0);
+    assert.equal(client.deleted.length, 0, 'no Telegram delete from a cross-account purge');
+    // Ada can still restore her item afterwards.
+    const restored = await call(baseUrl, `/items/${adaItem.id}/restore`, { method: 'POST', token: adaToken });
+    assert.equal(restored.status, 200);
+    assert.equal(restored.body.item.is_trashed, false);
+
+    // Avatar config is per-account (session-derived, never client-named):
+    // Grace reads her own empty config, not Ada's.
+    const put = await call(baseUrl, '/auth/avatar', {
+      method: 'PUT',
+      token: adaToken,
+      body: { config: { base: 3, hair: 5 } },
+    });
+    assert.equal(put.status, 200, JSON.stringify(put.body));
+    const graceAvatar = await call(baseUrl, '/auth/avatar', { token: graceToken });
+    assert.equal(graceAvatar.status, 200);
+    assert.equal(graceAvatar.body.avatar, null);
+    const adaAvatar = await call(baseUrl, '/auth/avatar', { token: adaToken });
+    assert.deepEqual(adaAvatar.body.avatar, { base: 3, hair: 5 });
+
+    // Recovery envelope likewise: Ada's envelope is invisible to Grace.
+    const envPut = await call(baseUrl, '/auth/recovery-envelope', {
+      method: 'PUT',
+      token: adaToken,
+      body: { envelope: 'ada-envelope-opaque' },
+    });
+    assert.equal(envPut.status, 200, JSON.stringify(envPut.body));
+    const graceEnv = await call(baseUrl, '/auth/recovery-envelope', { token: graceToken });
+    assert.equal(graceEnv.status, 404);
+    assert.equal(graceEnv.body.error.code, 'NO_RECOVERY_ENVELOPE');
+    const adaEnv = await call(baseUrl, '/auth/recovery-envelope', { token: adaToken });
+    assert.equal(adaEnv.status, 200);
+    assert.equal(adaEnv.body.envelope, 'ada-envelope-opaque');
+  } finally {
+    await close();
+  }
+});

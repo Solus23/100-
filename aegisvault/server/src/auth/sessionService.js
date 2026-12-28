@@ -66,6 +66,25 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
     approvedEmails.map((email) => String(email).trim().toLowerCase()).filter(Boolean),
   );
 
+  // Admission serialization. The new-account sequence — account lookup,
+  // invite validation, slot count, invite consume, account creation —
+  // must be atomic across concurrent exchanges: without it, two racers
+  // can both observe "cap-1 of cap" (their COUNTs snapshot the same
+  // pre-admission state) and both create accounts, bypassing the cap,
+  // and both can claim firstAccount. The bridge runs as a single
+  // instance, so an in-process promise chain is sufficient here; the
+  // stores' invite CAS additionally guarantees one code can never mint
+  // two accounts even across processes.
+  let admissionChain = Promise.resolve();
+  function withAdmissionLock(task) {
+    const run = admissionChain.then(task, task);
+    admissionChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   function tokenPair(accessExpiresAtMs, refreshExpiresAtMs) {
     const accessToken = newToken();
     const refreshToken = newToken();
@@ -126,9 +145,10 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
     // invitation code whose hash matches an unconsumed invite. The code is
     // consumed (CAS) only after both checks pass and before the account
     // row is created, so one code can never mint two accounts.
-    const existingAccount = await store.getAccountByFirebaseUid(claims.uid);
-    let firstAccount = false;
-    if (!existingAccount) {
+    const { account, existingAccount, firstAccount } = await withAdmissionLock(async () => {
+    const existing = await store.getAccountByFirebaseUid(claims.uid);
+    let first = false;
+    if (!existing) {
       if (inviteOnly) {
         const email = typeof claims.email === 'string' ? claims.email.toLowerCase() : null;
         const allowlisted = email !== null && approvedEmailSet.has(email);
@@ -158,7 +178,7 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
             code: 'ACCOUNT_LIMIT_REACHED',
           });
         }
-        firstAccount = activeCount === 0;
+        first = activeCount === 0;
         if (inviteToConsumeId) {
           const consumed = await store.consumeInvite(inviteToConsumeId, claims.uid);
           if (!consumed) {
@@ -168,16 +188,16 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
           }
         }
       } else {
-        firstAccount = (await store.countActiveAccounts()) === 0;
+        first = (await store.countActiveAccounts()) === 0;
       }
     }
 
     // The identity is verified at this point, so a store failure is a
     // database problem (503 DB_UNAVAILABLE, retryable), never a sign-in
     // rejection: the client's identity was fine.
-    let account;
+    let created;
     try {
-      account = await store.upsertAccountByFirebaseUid({
+      created = await store.upsertAccountByFirebaseUid({
         firebaseUid: claims.uid,
         email: claims.email,
         emailVerified: claims.emailVerified,
@@ -187,6 +207,8 @@ export function createSessionService({ verifier, store, accessTtlSec = 3600, ref
       log.error('account upsert failed during exchange', { message: error?.message });
       throw new HttpError(503, 'Account database is unavailable', { code: 'DB_UNAVAILABLE' });
     }
+    return { account: created, existingAccount: existing, firstAccount: first };
+    });
     if (account.status === 'pending-deletion') {
       throw forbidden('This account is being deleted', { code: 'ACCOUNT_PENDING_DELETION' });
     }

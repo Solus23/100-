@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 
 import { buildApp, listen } from './helpers/buildApp.js';
 import { createMemoryAccountStore } from '../src/store/AccountStore.js';
+import { createSessionService } from '../src/auth/sessionService.js';
 import { IdTokenError } from '../src/auth/idTokenVerifier.js';
 
 const USERS = {
@@ -179,4 +180,127 @@ test('invite admin surface 501s when no admin token is configured', async () => 
   } finally {
     await close();
   }
+});
+
+test('concurrent redemption: two new accounts racing for one slot — exactly one wins', async () => {
+  const store = createMemoryAccountStore();
+  const { app } = buildApp(
+    {
+      auth: {
+        inviteOnly: true,
+        maxAccounts: 1,
+        inviteAdminToken: 'admin-token-for-tests',
+        firebaseProjectId: 'test-project',
+        required: false,
+      },
+    },
+    { accountStore: store, idTokenVerifier: fakeVerifier() },
+  );
+  const { baseUrl, close } = await listen(app);
+  try {
+    const mint = async () => {
+      const res = await inviteAdmin(baseUrl, '/auth/invites', {
+        method: 'POST',
+        token: 'admin-token-for-tests',
+        body: {},
+      });
+      assert.equal(res.status, 201, JSON.stringify(res.body));
+      return res.body.code;
+    };
+    const codeAda = await mint();
+    const codeGrace = await mint();
+
+    // Both exchanges are in flight at once; the count-check → consume →
+    // create sequence must be atomic w.r.t. other admissions or both
+    // would observe "0 of 1" and the cap would be bypassed.
+    const [ada, grace] = await Promise.all([
+      exchange(baseUrl, 'token-ada', codeAda),
+      exchange(baseUrl, 'token-grace', codeGrace),
+    ]);
+    assert.deepEqual([ada.status, grace.status].sort((a, b) => a - b), [200, 403]);
+    const loser = ada.status === 403 ? ada : grace;
+    assert.equal(loser.body.error.code, 'ACCOUNT_LIMIT_REACHED');
+    assert.equal(await store.countActiveAccounts(), 1);
+  } finally {
+    await close();
+  }
+});
+
+test('concurrent same-code redemption mints exactly one account', async () => {
+  const store = createMemoryAccountStore();
+  const { app } = buildApp(
+    {
+      auth: {
+        inviteOnly: true,
+        maxAccounts: 5,
+        inviteAdminToken: 'admin-token-for-tests',
+        firebaseProjectId: 'test-project',
+        required: false,
+      },
+    },
+    { accountStore: store, idTokenVerifier: fakeVerifier() },
+  );
+  const { baseUrl, close } = await listen(app);
+  try {
+    const minted = await inviteAdmin(baseUrl, '/auth/invites', {
+      method: 'POST',
+      token: 'admin-token-for-tests',
+      body: {},
+    });
+    assert.equal(minted.status, 201, JSON.stringify(minted.body));
+    const [a, b] = await Promise.all([
+      exchange(baseUrl, 'token-ada', minted.body.code),
+      exchange(baseUrl, 'token-grace', minted.body.code),
+    ]);
+    assert.deepEqual([a.status, b.status].sort((x, y) => x - y), [200, 403]);
+    const loser = a.status === 403 ? a : b;
+    assert.equal(loser.body.error.code, 'INVITE_INVALID');
+    assert.equal(await store.countActiveAccounts(), 1);
+  } finally {
+    await close();
+  }
+});
+
+test('service-level admission race: a delayed count cannot admit two accounts into one slot', async () => {
+  const inner = createMemoryAccountStore();
+  // Delay countActiveAccounts so both racing exchanges observe the
+  // pre-admission count before either creates its account — the exact
+  // interleaving that would bypass the cap if count → consume → create
+  // were not serialized. (Over HTTP the window is timing-dependent; at
+  // the service boundary it is deterministic.)
+  const slowStore = new Proxy(inner, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop === 'countActiveAccounts') {
+        return async (...args) => {
+          // Capture the value NOW (as a database COUNT snapshot would),
+          // then delay the response: both racers observe the stale
+          // pre-admission count before either creates its account.
+          const captured = value.apply(target, args);
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          return captured;
+        };
+      }
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const service = createSessionService({
+    verifier: fakeVerifier(),
+    store: slowStore,
+    inviteOnly: true,
+    maxAccounts: 1,
+  });
+  const inviteA = await service.createInviteCode({});
+  const inviteB = await service.createInviteCode({});
+
+  const settled = await Promise.allSettled([
+    service.exchangeIdToken('token-ada', { inviteCode: inviteA.code }),
+    service.exchangeIdToken('token-grace', { inviteCode: inviteB.code }),
+  ]);
+  const fulfilled = settled.filter((s) => s.status === 'fulfilled');
+  const rejected = settled.filter((s) => s.status === 'rejected');
+  assert.equal(fulfilled.length, 1, `expected exactly one admission, got ${JSON.stringify(settled.map((s) => s.status))}`);
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].reason.details?.code, 'ACCOUNT_LIMIT_REACHED');
+  assert.equal(await inner.countActiveAccounts(), 1);
 });

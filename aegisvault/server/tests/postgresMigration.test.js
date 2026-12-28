@@ -144,7 +144,7 @@ test('upgrade: pre-owner_id table migrates without losing its rows', { skip: SKI
 
 test('row-level security: enabled on all vault tables, backend access preserved', { skip: SKIP }, async () => {
   const pool = new pg.Pool({ connectionString: PG_URL });
-  const ALL = ['vault_items', 'vault_tombstones', 'vault_accounts', 'vault_sessions', 'vault_key_backup'];
+  const ALL = ['vault_items', 'vault_tombstones', 'vault_accounts', 'vault_sessions', 'vault_key_backup', 'vault_item_variants', 'media_processing_jobs', 'vault_invites', 'vault_deletion_jobs', 'vault_meta'];
   const dropAll = () => pool.query(`DROP TABLE IF EXISTS ${ALL.join(', ')} CASCADE`);
   const rlsFlags = async () => {
     const { rows } = await pool.query(
@@ -171,7 +171,7 @@ test('row-level security: enabled on all vault tables, backend access preserved'
     await keyBackup.put(Buffer.from('cipher-envelope-bytes'), 'abc123', null);
 
     let rows = await rlsFlags();
-    assert.equal(rows.length, 5, 'all five vault tables exist');
+    assert.equal(rows.length, 10, 'all ten vault tables exist (incl. adaptive-streaming metadata, invites, deletion jobs, meta)');
     for (const row of rows) {
       assert.equal(row.relrowsecurity, true, `${row.relname} must have RLS enabled`);
     }

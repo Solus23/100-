@@ -158,6 +158,8 @@ CREATE INDEX IF NOT EXISTS idx_media_processing_jobs_status ON media_processing_
 -- the RLS flag, which is safe on plain PostgreSQL too.)
 ALTER TABLE ${TABLE} ENABLE ROW LEVEL SECURITY;
 ALTER TABLE vault_tombstones ENABLE ROW LEVEL SECURITY;
+ALTER TABLE vault_item_variants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE media_processing_jobs ENABLE ROW LEVEL SECURITY;
 `;
 
 /** Column order used by inserts, so values and placeholders cannot drift. */
