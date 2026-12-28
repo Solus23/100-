@@ -4,6 +4,7 @@ import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 
 import {
   createIdTokenVerifier,
+  createGoogleSigningKeyResolver,
   IdTokenError,
 } from '../src/auth/idTokenVerifier.js';
 
@@ -129,4 +130,60 @@ test('malformed tokens are rejected', async () => {
 test('no project id means auth is not configured', () => {
   assert.equal(createIdTokenVerifier({ projectId: '' }), null);
   assert.equal(createIdTokenVerifier({}), null);
+});
+
+// Throwaway self-signed cert (CN=tele-test) — only its public key is used,
+// to prove the resolver caches and falls back. Not a credential.
+const TEST_CERT_PEM = `-----BEGIN CERTIFICATE-----
+MIIDCTCCAfGgAwIBAgIUelZOQDx041BTykpJt3M65UlvjA0wDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJdGVsZS10ZXN0MB4XDTI2MTIyODExMTcxOVoXDTM2MTIy
+NTExMTcxOVowFDESMBAGA1UEAwwJdGVsZS10ZXN0MIIBIjANBgkqhkiG9w0BAQEF
+AAOCAQ8AMIIBCgKCAQEAofbUGzBVf4fiyAudpiqSXSI26umpICuTjnuYTV95Xql5
+7xRVH1LaGu7jqwYtDiMJ8eFlZxDd/ieZ53bfkVkDUiWbDRNfJ0hHjKlt6Vpu6nXt
+NlcuuaWDmclNGX3qYiuOyi+WMNAjVz/4AYdOGnvyR2hCc2kIk2zYSpSXFHqEfl6z
+MbtCChLrnztb6d7yXQRsMu17txxbez0cOU5pJwGUmEL1sUQaxqGNZyANhHY43FGH
+wf9bgAZD6VHRDu8C+j2nrD1jdrzyDHQRCXXLCRVaUkbydtO22dEaCUsbOfz2UswI
+CP1ta+1Sv+5SkGz81PuOiVr7QxruaC6nMX/iIqcpFQIDAQABo1MwUTAdBgNVHQ4E
+FgQUdQVViSPxpa43CEYXvma181KMk70wHwYDVR0jBBgwFoAUdQVViSPxpa43CEYX
+vma181KMk70wDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEACZca
+lNFWKvrQKBMOhPLY0uVOfUz6UjBykgxTjCfpn3wMNun+4DH26aZg7lit7pQFRLVX
+onf5e+fyfIOy7IclUGbcMaHRet81gZe2EISbI29TbY0Q4agf4j1UO0Bkc4J1Aide
+51iIaLXHqUxdJEgsKFQTywkSpS2ivWAM5GN/hs8y+DDvTKjAmTznCSJGXcyZUzm6
+lu86/2x6e60jq0ZYm1j6QgUyUcDzcXS4ajSjavYvyX5/xPYiIfropvAufE4fdc9Q
+0No+f38angmz6TkizA0Zvdu40waiEgWdalp3Tx2voogEB49CZiIwFTsU5XDjBSFt
+WVZG5oc23Xyu1s4Jng==
+-----END CERTIFICATE-----`;
+
+test('a failed cert refetch falls back to the cached key instead of rejecting', async (t) => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return { ok: true, json: async () => ({ 'test-kid': TEST_CERT_PEM }) };
+    }
+    throw new Error('network down');
+  };
+  t.mock.timers.enable({ apis: ['Date'] });
+  try {
+    const resolveKey = createGoogleSigningKeyResolver({ fetchImpl });
+    const first = await resolveKey('test-kid');
+    assert.ok(first, 'first resolution populates the cache');
+
+    // Past the 6h freshness window the next resolution must refetch; the
+    // refetch fails, so the cached key is the only thing standing between
+    // "stale but valid" and rejecting every sign-in.
+    t.mock.timers.tick(7 * 60 * 60 * 1000);
+    const second = await resolveKey('test-kid');
+    assert.equal(second, first);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test('an unknown kid with failing cert fetch still errors', async () => {
+  const fetchImpl = async () => {
+    throw new Error('network down');
+  };
+  const resolveKey = createGoogleSigningKeyResolver({ fetchImpl });
+  await assert.rejects(resolveKey('no-such-kid'), /network down/);
 });

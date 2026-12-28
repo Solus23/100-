@@ -7,7 +7,7 @@ import { logger } from '../lib/logger.js';
 
 const log = logger.child({ mod: 'health' });
 
-export function createHealthHandlers({ store, gateway, config, startedAt = Date.now(), accountStoreKind = 'unknown' }) {
+export function createHealthHandlers({ store, gateway, config, startedAt = Date.now(), accountStoreKind = 'unknown', authConfigured = false }) {
   const ping = (req, res) => {
     res.set('Cache-Control', 'no-store');
     res.status(200).json({
@@ -15,6 +15,13 @@ export function createHealthHandlers({ store, gateway, config, startedAt = Date.
       service: 'aegisvault-bridge',
       uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
       time: new Date().toISOString(),
+      // Deployment diagnostics that are safe to expose unauthenticated:
+      // whether a Firebase project is configured (boolean only — never
+      // the value) and the short git commit Render injects at deploy
+      // time, so "which code is live / is auth set up?" is answerable
+      // without dashboard access or exposing any secret.
+      authConfigured,
+      commit: process.env.RENDER_GIT_COMMIT ? process.env.RENDER_GIT_COMMIT.slice(0, 7) : null,
     });
   };
 
@@ -25,6 +32,7 @@ export function createHealthHandlers({ store, gateway, config, startedAt = Date.
       // Sanitized session-storage kind only (never credentials): 'memory'
       // here means DATABASE_URL is unset and sessions die on every restart.
       checks.accountStore = accountStoreKind;
+      checks.firebase = authConfigured ? 'configured' : 'not-configured';
       const telegram = typeof gateway.status === 'function' ? await gateway.status() : {};
 
       try {

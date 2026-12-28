@@ -61,7 +61,10 @@ export function createGoogleSigningKeyResolver({ fetchImpl = fetch, certsUrl = F
   let fetchedAt = 0;
 
   async function refresh() {
-    const response = await fetchImpl(certsUrl);
+    // Bounded so a hung certs endpoint surfaces as CERTS_UNAVAILABLE
+    // (a retryable 503 upstream) instead of hanging the exchange until
+    // the client times out.
+    const response = await fetchImpl(certsUrl, { signal: AbortSignal.timeout(5_000) });
     if (!response.ok) {
       throw new IdTokenError('CERTS_UNAVAILABLE', 'Could not load signing certificates');
     }
@@ -80,7 +83,16 @@ export function createGoogleSigningKeyResolver({ fetchImpl = fetch, certsUrl = F
   return async function resolveKey(kid) {
     const fresh = Date.now() - fetchedAt < 6 * 60 * 60 * 1000;
     if (!cache.has(kid) || !fresh) {
-      await refresh();
+      try {
+        await refresh();
+      } catch (error) {
+        // A failed refetch must not lock out every user when a (possibly
+        // stale) cached key for this kid is already known: a previous
+        // rotation's public key can only fail signature checks, never
+        // forge one. Only an unknown kid with no usable cache is an
+        // error (CERTS_UNAVAILABLE, retryable upstream).
+        if (!cache.has(kid)) throw error;
+      }
     }
     return cache.get(kid) ?? null;
   };

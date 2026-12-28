@@ -84,6 +84,46 @@ describe('/health failure detail', () => {
   });
 });
 
+describe('/ping deployment diagnostics', () => {
+  function pingApp(configOverrides) {
+    const store = {
+      kind: 'postgres',
+      stats: async () => ({ items: 0, bytes: 0 }),
+    };
+    const gateway = {
+      status: () => ({}),
+      probe: async () => ({ latencyMs: 1 }),
+      async close() {},
+    };
+    return createApp({
+      config: baseConfig(configOverrides),
+      store,
+      gateway,
+      tempStorage: createTempStorage({ ttlMs: 60_000 }),
+    });
+  }
+
+  test('reports whether Firebase auth is configured, without exposing the value', async () => {
+    const closers = [];
+    try {
+      const unconfigured = await listen(pingApp({}));
+      closers.push(unconfigured.close);
+      const off = await (await fetch(`${unconfigured.baseUrl}/ping`)).json();
+      assert.equal(off.authConfigured, false);
+      assert.ok('commit' in off);
+
+      const configured = await listen(pingApp({ auth: { firebaseProjectId: 'demo-project' } }));
+      closers.push(configured.close);
+      const on = await (await fetch(`${configured.baseUrl}/ping`)).json();
+      assert.equal(on.authConfigured, true);
+      // The project id itself is never echoed back.
+      assert.equal(JSON.stringify(on).includes('demo-project'), false);
+    } finally {
+      await Promise.all(closers.map((close) => close()));
+    }
+  });
+});
+
 describe('describeChannelError', () => {
   test('maps Telegram codes to an actionable sentence', () => {
     assert.match(describeChannelError({ errorMessage: 'CHANNEL_INVALID' }, '-100123'), /resolve-channel/);

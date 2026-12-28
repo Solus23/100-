@@ -221,7 +221,7 @@ class MockAuthProvider(
         return AuthResult.Success(updated.toUser())
     }
 
-    override suspend fun accessToken(): AccessToken? {
+    override suspend fun accessToken(forceRefresh: Boolean): AccessToken? {
         val current = currentRecord() ?: return null
         val token = "mock-session-" + ByteArray(12).also { random.nextBytes(it) }
             .joinToString("") { "%02x".format(it) }

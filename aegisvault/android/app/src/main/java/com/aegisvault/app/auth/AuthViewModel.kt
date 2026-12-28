@@ -62,9 +62,34 @@ class AuthViewModel(
          * was never even evaluated — this is never an "expired session").
          */
         data class NotConfigured(val error: BackendAuthException) : RenewalOutcome
+
+        /**
+         * The bridge refused the identity because its email is unverified
+         * (403 EMAIL_NOT_VERIFIED). Distinct from Invalid: the fix is
+         * verifying the email, not signing in again blindly.
+         */
+        data class EmailVerificationRequired(val error: BackendAuthException) : RenewalOutcome
+
+        /**
+         * The bridge's account database is unavailable (503
+         * DB_UNAVAILABLE). Transient for the user (retry later), but
+         * reported distinctly so a down database is never mistaken for a
+         * rejected sign-in.
+         */
+        data class DatabaseUnavailable(val error: BackendAuthException) : RenewalOutcome
+
+        /**
+         * The exchanged Firebase token was already expired server-side
+         * (401 TOKEN_EXPIRED) — even after the one forced-refresh retry.
+         * Distinct from a generic rejection so the user is told to sign
+         * in again rather than that their sign-in was refused.
+         */
+        data class TokenExpired(val error: BackendAuthException) : RenewalOutcome
     }
 
-    private enum class RestoreBackendOutcome { READY, TRANSIENT, DEAD, NOT_CONFIGURED }
+    private enum class RestoreBackendOutcome {
+        READY, TRANSIENT, DEAD, NOT_CONFIGURED, EMAIL_UNVERIFIED, DATABASE_UNAVAILABLE
+    }
 
     // Single-flight renewal: concurrent token requests (UI calls, workers,
     // the OkHttp authenticator) share one refresh rotation instead of
@@ -133,6 +158,9 @@ class AuthViewModel(
     sealed interface FreshTokenResult {
         data class Token(val accessToken: String) : FreshTokenResult
         data object NotConfigured : FreshTokenResult
+        data object EmailVerificationRequired : FreshTokenResult
+        data object DatabaseUnavailable : FreshTokenResult
+        data object TokenExpired : FreshTokenResult
         data object Rejected : FreshTokenResult
         data object Unavailable : FreshTokenResult
     }
@@ -176,6 +204,12 @@ class AuthViewModel(
             // renewal failure kind — same fallback freshAccessToken had.
             is RenewalOutcome.NotConfigured -> sessions.validAccessToken()
                 ?.let { FreshTokenResult.Token(it) } ?: FreshTokenResult.NotConfigured
+            is RenewalOutcome.EmailVerificationRequired -> sessions.validAccessToken()
+                ?.let { FreshTokenResult.Token(it) } ?: FreshTokenResult.EmailVerificationRequired
+            is RenewalOutcome.DatabaseUnavailable -> sessions.validAccessToken()
+                ?.let { FreshTokenResult.Token(it) } ?: FreshTokenResult.DatabaseUnavailable
+            is RenewalOutcome.TokenExpired -> sessions.validAccessToken()
+                ?.let { FreshTokenResult.Token(it) } ?: FreshTokenResult.TokenExpired
             is RenewalOutcome.Invalid -> sessions.validAccessToken()
                 ?.let { FreshTokenResult.Token(it) } ?: FreshTokenResult.Rejected
             else -> storedOrUnavailable()
@@ -199,6 +233,9 @@ class AuthViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: BackendAuthException) {
+                // A down account database is retryable, not a rejection —
+                // and a fresh exchange would hit the same database.
+                if (e.isDatabaseUnavailable) return RenewalOutcome.DatabaseUnavailable(e)
                 if (e.isTransient) return RenewalOutcome.Transient(e)
                 // Definitively rejected: fall through to a fresh exchange.
             } catch (e: Exception) {
@@ -207,36 +244,54 @@ class AuthViewModel(
                 )
             }
         }
-        val idToken = try {
-            provider.accessToken()?.value
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            return RenewalOutcome.Transient(
-                BackendAuthException(null, null, "Identity token unavailable", e),
+        // One exchange attempt; a TOKEN_EXPIRED verdict earns exactly one
+        // retry with a force-refreshed ID token (a skewed device clock can
+        // make the SDK's cached token stale server-side while it still
+        // looks fresh locally). Every other failure classifies at once.
+        var forcedRetry = false
+        while (true) {
+            val idToken = try {
+                provider.accessToken(forceRefresh = forcedRetry)?.value
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return RenewalOutcome.Transient(
+                    BackendAuthException(null, null, "Identity token unavailable", e),
+                )
+            } ?: return RenewalOutcome.Invalid(
+                BackendAuthException(401, null, "No identity token available"),
             )
-        } ?: return RenewalOutcome.Invalid(
-            BackendAuthException(401, null, "No identity token available"),
-        )
-        return try {
-            RenewalOutcome.Fresh(client.exchange(idToken, deviceLabel))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: BackendAuthException) {
-            // 501 also matches isTransient (>= 500) — check it first so a
-            // server-side setup gap is never misreported as a flaky network.
-            if (e.isNotConfigured) {
-                RenewalOutcome.NotConfigured(e)
-            } else if (e.isTransient) {
-                RenewalOutcome.Transient(e)
-            } else {
-                RenewalOutcome.Invalid(e)
+            try {
+                return RenewalOutcome.Fresh(client.exchange(idToken, deviceLabel))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: BackendAuthException) {
+                if (e.isTokenExpired && !forcedRetry) {
+                    forcedRetry = true
+                    continue
+                }
+                return classifyExchangeFailure(e)
+            } catch (e: Exception) {
+                return RenewalOutcome.Transient(
+                    BackendAuthException(null, null, "Backend unreachable", e),
+                )
             }
-        } catch (e: Exception) {
-            RenewalOutcome.Transient(
-                BackendAuthException(null, null, "Backend unreachable", e),
-            )
         }
+    }
+
+    /**
+     * Maps an exchange failure to its outcome. Order matters: 501 and the
+     * coded 503s also match isTransient (>= 500), so the specific codes are
+     * checked first — a setup gap, a down database, or an unverified email
+     * must never be misreported as a flaky network or a rejection.
+     */
+    private fun classifyExchangeFailure(e: BackendAuthException): RenewalOutcome = when {
+        e.isNotConfigured -> RenewalOutcome.NotConfigured(e)
+        e.isEmailNotVerified -> RenewalOutcome.EmailVerificationRequired(e)
+        e.isDatabaseUnavailable -> RenewalOutcome.DatabaseUnavailable(e)
+        e.isTransient -> RenewalOutcome.Transient(e)
+        e.isTokenExpired -> RenewalOutcome.TokenExpired(e)
+        else -> RenewalOutcome.Invalid(e)
     }
 
     /**
@@ -330,6 +385,31 @@ class AuthViewModel(
                             )
                         }
                     }
+                    RestoreBackendOutcome.EMAIL_UNVERIFIED -> {
+                        // The bridge insists this identity's email is not
+                        // verified (the local flag disagreed). Route to the
+                        // verify screen like every other unverified restore;
+                        // nothing is cleared — verifying re-enables exchange.
+                        _state.update {
+                            it.copy(
+                                user = user, screen = Screen.VERIFY_EMAIL,
+                                notice = "One more step: verify your email to continue.",
+                            )
+                        }
+                    }
+                    RestoreBackendOutcome.DATABASE_UNAVAILABLE -> {
+                        // Identity verified, but the bridge's account
+                        // database is down. The gate lifts (this says
+                        // nothing about the user), nothing is cleared, and
+                        // the next launch or token-needing call reconnects.
+                        _state.update {
+                            it.copy(
+                                user = user, authenticated = true,
+                                notice = "Signed in, but the server's database is unavailable right now. " +
+                                    "Your session is saved and connects automatically once it's back.",
+                            )
+                        }
+                    }
                     RestoreBackendOutcome.DEAD -> {
                         // The server definitively rejected the refresh
                         // token AND a fresh exchange: the session really
@@ -367,19 +447,39 @@ class AuthViewModel(
      */
     private suspend fun restoreBackendSession(user: AuthUser): RestoreBackendOutcome {
         if (sessions.isValidFor(user.uid)) return RestoreBackendOutcome.READY
+        var lastWasDatabase = false
         for (attempt in 0 until RESTORE_RENEW_ATTEMPTS) {
             when (renewSingleFlight(user)) {
                 is RenewalOutcome.Fresh -> return RestoreBackendOutcome.READY
                 is RenewalOutcome.Invalid -> return RestoreBackendOutcome.DEAD
+                // An expired-token verdict survived the forced-refresh
+                // retry inside the renewal: the session really is over.
+                is RenewalOutcome.TokenExpired -> return RestoreBackendOutcome.DEAD
                 // Retrying a setup gap is pointless — surface it immediately.
                 is RenewalOutcome.NotConfigured -> return RestoreBackendOutcome.NOT_CONFIGURED
-                is RenewalOutcome.Transient ->
+                // The bridge insists the email is unverified: retrying the
+                // exchange cannot change that — route to verification now.
+                is RenewalOutcome.EmailVerificationRequired ->
+                    return RestoreBackendOutcome.EMAIL_UNVERIFIED
+                is RenewalOutcome.DatabaseUnavailable -> {
+                    lastWasDatabase = true
                     if (attempt < RESTORE_RENEW_ATTEMPTS - 1) {
                         delay(renewalRetryDelayMs(attempt))
                     }
+                }
+                is RenewalOutcome.Transient -> {
+                    lastWasDatabase = false
+                    if (attempt < RESTORE_RENEW_ATTEMPTS - 1) {
+                        delay(renewalRetryDelayMs(attempt))
+                    }
+                }
             }
         }
-        return RestoreBackendOutcome.TRANSIENT
+        return if (lastWasDatabase) {
+            RestoreBackendOutcome.DATABASE_UNAVAILABLE
+        } else {
+            RestoreBackendOutcome.TRANSIENT
+        }
     }
 
     /**
@@ -588,6 +688,37 @@ class AuthViewModel(
                             busy = false, password = "", user = user, showSuccess = true,
                             notice = "Signed in. This server isn't set up for sign-in yet — " +
                                 "finish the server setup, then sign in again to finish connecting.",
+                        )
+                    }
+                    delay(SUCCESS_DELAY_MS)
+                    _state.update { it.copy(showSuccess = false, authenticated = true) }
+                    return@launch
+                }
+                // Same soft landing for a down account database or an
+                // already-expired sign-in token: Firebase identity is
+                // verified, the gate still lifts (legacy-secret vault
+                // access while AUTH_REQUIRED=false), and the next launch
+                // retries establishment via restoreSession(). The user is
+                // told which server-side problem remains instead of a
+                // silent failure surfacing later as a generic rejection.
+                if (failure?.isDatabaseUnavailable == true) {
+                    _state.update {
+                        it.copy(
+                            busy = false, password = "", user = user, showSuccess = true,
+                            notice = "Signed in. The server's database is unavailable right now — " +
+                                "your sign-in is saved and finishes connecting automatically once it's back.",
+                        )
+                    }
+                    delay(SUCCESS_DELAY_MS)
+                    _state.update { it.copy(showSuccess = false, authenticated = true) }
+                    return@launch
+                }
+                if (failure?.isTokenExpired == true) {
+                    _state.update {
+                        it.copy(
+                            busy = false, password = "", user = user, showSuccess = true,
+                            notice = "Signed in, but your sign-in token had already expired. " +
+                                "If vault calls fail, sign in once more.",
                         )
                     }
                     delay(SUCCESS_DELAY_MS)

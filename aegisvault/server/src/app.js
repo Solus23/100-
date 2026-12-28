@@ -102,7 +102,7 @@ export function createApp({ config, store: storeDep, gateway: gatewayDep, tempSt
   // is set. Both collaborators are injectable for tests. Created before the
   // health handlers so /health can report the real store kind.
   const accountStore = accountStoreDep ?? createAccountStore(config);
-  const { ping, health } = createHealthHandlers({ store, gateway, config, startedAt: Date.now(), accountStoreKind: accountStore.kind });
+  const { ping, health } = createHealthHandlers({ store, gateway, config, startedAt: Date.now(), accountStoreKind: accountStore.kind, authConfigured: Boolean(config.auth?.firebaseProjectId) });
   const idTokenVerifier =
     idTokenVerifierDep === undefined
       ? createIdTokenVerifier({ projectId: config.auth?.firebaseProjectId })

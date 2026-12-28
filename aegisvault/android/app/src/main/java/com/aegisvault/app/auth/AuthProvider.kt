@@ -64,8 +64,14 @@ interface AuthProvider {
     /** Re-reads the current user (email verification status may have changed). */
     suspend fun reloadCurrentUser(): AuthResult
 
-    /** A fresh short-lived backend access token for the current user, if any. */
-    suspend fun accessToken(): AccessToken?
+    /**
+     * A fresh short-lived backend access token for the current user, if any.
+     * [forceRefresh] bypasses the SDK's cached token — used once when the
+     * bridge reports the exchanged token as expired, since a skewed device
+     * clock can make the SDK hand out a token the server sees as stale
+     * while it still looks fresh locally.
+     */
+    suspend fun accessToken(forceRefresh: Boolean = false): AccessToken?
 
     fun currentUser(): AuthUser?
     fun signOut()
