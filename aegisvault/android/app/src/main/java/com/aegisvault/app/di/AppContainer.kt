@@ -835,7 +835,11 @@ class AppContainer(context: Context) {
                 .header("Authorization", "Bearer $token")
                 .get()
                 .build()
-            val call = httpClient.newCall(request)
+            // The manual diagnostic bypasses the session authenticator: its
+            // verdict must be about the pasted credential alone, never
+            // rescued (or masked) by a silent session-token retry.
+            val client = if (manualDiagnostic) network.plainClient() else httpClient
+            val call = client.newCall(request)
             // Whole-call deadline (covers the interceptor's retries too), so
             // a sleeping free-tier bridge can't hold the probe for minutes:
             // connect (60s client default) + 3 attempts x 40s read timeout.
@@ -845,11 +849,22 @@ class AppContainer(context: Context) {
                     response.isSuccessful -> ConnectionStatus.Online(System.currentTimeMillis() - started)
                     response.code == 401 || response.code == 403 ->
                         if (manualDiagnostic) {
+                            // Surface the server's sanitized reason: the bridge
+                            // distinguishes a wrong legacy secret
+                            // (INVALID_VAULT_SECRET) from account-only mode
+                            // (INVALID_SESSION_TOKEN), opposite fixes.
+                            val body = response.body?.string().orEmpty()
+                            val serverError = runCatching {
+                                val error = org.json.JSONObject(body).optJSONObject("error")
+                                (error?.optString("code")?.takeIf { it.isNotBlank() } to
+                                    error?.optString("message")?.takeIf { it.isNotBlank() })
+                            }.getOrDefault(null to null)
                             ConnectionStatus.Broken(
-                                "The pasted token was rejected by the server (HTTP ${response.code}). " +
-                                    "If it's the legacy server secret, check it matches the bridge's " +
-                                    "VAULT_API_SECRET exactly. Google sign-in is unaffected — it uses " +
-                                    "your account session, not this value.",
+                                manualRejectionMessage(
+                                    response.code,
+                                    serverError.first,
+                                    serverError.second,
+                                ),
                             )
                         } else {
                             ConnectionStatus.Unauthorized
@@ -1015,8 +1030,65 @@ internal fun probeToken(sessionToken: String?, secret: String): String? =
  * account-first probe. Pure so the selection is unit-testable; the UI
  * must never route a typed value through account-session renewal.
  */
-internal fun explicitTestToken(typed: String): String? =
-    typed.trim().takeIf { it.isNotBlank() }
+internal fun explicitTestToken(typed: String): String? {
+    var value = typed.trim()
+    // Paste artifacts: the whole "Bearer <value>" header value, or even a
+    // copied "Authorization: Bearer <value>" line. Presented as-is the app
+    // would send "Bearer Bearer <value>" and the bridge would compare
+    // "Bearer <value>" against VAULT_API_SECRET — a 401 for a credential
+    // that was actually correct. Strip scheme prefixes (repeatedly, so a
+    // doubly-prefixed paste also survives). A scheme must be followed by
+    // whitespace, so a secret that merely starts with the letters B-e-a-r-e-r
+    // is untouched.
+    while (true) {
+        val stripped = when {
+            value.length > 14 &&
+                value.regionMatches(0, "authorization:", 0, 14, ignoreCase = true) ->
+                value.substring(14).trim()
+            value.length > 6 &&
+                value.regionMatches(0, "bearer", 0, 6, ignoreCase = true) &&
+                value[6].isWhitespace() ->
+                value.substring(6).trim()
+            else -> break
+        }
+        if (stripped == value) break
+        value = stripped
+    }
+    return value.takeIf { it.isNotBlank() }
+}
+
+/**
+ * User-facing wording for a rejected MANUAL diagnostic credential. The
+ * bridge distinguishes a wrong legacy secret (`INVALID_VAULT_SECRET`)
+ * from account-only mode (`SESSION_TOKEN_REQUIRED` /
+ * `INVALID_SESSION_TOKEN`), which need opposite fixes — say which one
+ * instead of one generic rejection. The server's own message is quoted
+ * when present (bridge error messages are client-safe by design).
+ */
+internal fun manualRejectionMessage(
+    httpCode: Int,
+    serverCode: String?,
+    serverMessage: String?,
+): String {
+    val lead = "The pasted token was rejected by the server (HTTP $httpCode)."
+    val detail = serverMessage?.takeIf { it.isNotBlank() }?.let { " Server says: $it" }.orEmpty()
+    return when (serverCode) {
+        "INVALID_VAULT_SECRET" ->
+            "$lead$detail It doesn't match the bridge's VAULT_API_SECRET. " +
+                "Check the value in the bridge's environment (Render dashboard → " +
+                "Environment → VAULT_API_SECRET) and paste it again — a leading " +
+                "\"Bearer \" is tolerated and stripped. Google sign-in is unaffected: " +
+                "it uses your account session, not this value."
+        "SESSION_TOKEN_REQUIRED", "INVALID_SESSION_TOKEN" ->
+            "$lead$detail The server is in account-only mode (AUTH_REQUIRED) and " +
+                "does not accept the pasted secret at all — by design, not a typo. " +
+                "Sign in with Google instead; this box cannot authenticate account data."
+        else ->
+            "$lead$detail If it's the legacy server secret, check it matches the bridge's " +
+                "VAULT_API_SECRET exactly. Google sign-in is unaffected — it uses " +
+                "your account session, not this value."
+    }
+}
 
 /**
  * Pure vault-bearer selection behind [AppContainer.vaultBearer], pinned by

@@ -3,6 +3,7 @@ package com.aegisvault.app.di
 import com.aegisvault.app.auth.ProviderKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -69,6 +70,32 @@ class ExplicitTestTokenTest {
     fun `blank field means automatic account-first probe`() {
         assertNull(explicitTestToken(""))
         assertNull(explicitTestToken("   "))
+    }
+
+    @Test
+    fun `pasted Bearer scheme is stripped before presenting`() {
+        // Regression: pasting the whole "Bearer <value>" header made the
+        // app send "Bearer Bearer <value>", which the bridge compared
+        // against VAULT_API_SECRET verbatim and rejected with 401 — even
+        // though the credential itself was correct.
+        assertEquals("legacy-secret-value", explicitTestToken("Bearer legacy-secret-value"))
+        assertEquals("legacy-secret-value", explicitTestToken("bearer  legacy-secret-value"))
+        assertEquals("legacy-secret-value", explicitTestToken("BEARER legacy-secret-value"))
+        assertEquals(
+            "legacy-secret-value",
+            explicitTestToken("Authorization: Bearer legacy-secret-value"),
+        )
+        assertEquals(
+            "legacy-secret-value",
+            explicitTestToken("Bearer Bearer legacy-secret-value"),
+        )
+    }
+
+    @Test
+    fun `scheme-like secret without following whitespace is untouched`() {
+        assertEquals("BearerXlegacy-secret", explicitTestToken("BearerXlegacy-secret"))
+        assertNull(explicitTestToken("Bearer"))
+        assertNull(explicitTestToken("Bearer "))
     }
 
     @Test
@@ -180,5 +207,40 @@ class VaultBearerSelectionTest {
                 legacySecret = "legacy-secret-value",
             ),
         )
+    }
+}
+
+/**
+ * Manual-diagnostic rejection wording. The bridge distinguishes a wrong
+ * legacy secret from account-only mode by stable error codes; the app
+ * must surface the right one (and the server's sanitized message)
+ * instead of a single generic 401 explanation.
+ */
+class ManualRejectionMessageTest {
+
+    @Test
+    fun `wrong legacy secret names the mismatch and quotes the server`() {
+        val text = manualRejectionMessage(401, "INVALID_VAULT_SECRET", "Invalid vault API secret")
+        assertTrue(text.contains("HTTP 401"))
+        assertTrue(text.contains("Invalid vault API secret"))
+        assertTrue(text.contains("doesn't match the bridge's VAULT_API_SECRET"))
+        assertTrue(text.contains("Google sign-in is unaffected"))
+    }
+
+    @Test
+    fun `account-only mode is explained as by-design, not a typo`() {
+        val text = manualRejectionMessage(401, "INVALID_SESSION_TOKEN", "Invalid or expired session token")
+        assertTrue(text.contains("account-only mode"))
+        assertTrue(text.contains("does not accept the pasted secret"))
+        val required = manualRejectionMessage(401, "SESSION_TOKEN_REQUIRED", null)
+        assertTrue(required.contains("account-only mode"))
+    }
+
+    @Test
+    fun `unknown code falls back to generic guidance with server detail`() {
+        val text = manualRejectionMessage(403, null, "Forbidden")
+        assertTrue(text.contains("HTTP 403"))
+        assertTrue(text.contains("Server says: Forbidden"))
+        assertTrue(text.contains("VAULT_API_SECRET exactly"))
     }
 }

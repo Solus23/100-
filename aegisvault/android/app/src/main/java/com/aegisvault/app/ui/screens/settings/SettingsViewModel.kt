@@ -540,19 +540,23 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                 )
                 return false
             }
+            // Normalize pastes that include the "Bearer " scheme (or a whole
+            // "Authorization: Bearer ..." line): the credential itself is
+            // what must be length-checked, saved, and later presented.
+            val credential = explicitTestToken(typed).orEmpty()
             // The bridge refuses to start with a secret under 16 characters, so a
             // shorter one cannot be right. Say how much arrived: that shows at once
             // whether the paste was cut off. Nothing is saved in this case.
             val minLength = 16
-            if (typed.length < minLength) {
+            if (credential.length < minLength) {
                 container.connectionStatus.value = ConnectionStatus.Broken(
-                    "Only ${typed.length} characters reached the app, but the server's secret " +
+                    "Only ${credential.length} characters reached the app, but the server's secret " +
                         "is at least $minLength, so it was probably cut off when pasting. " +
                         "Tap the eye icon to see what was received. Your saved secret was not changed.",
                 )
                 return false
             }
-            updateSecret(typed)
+            updateSecret(credential)
         }
         // A typed value is tested AS-IS (manual diagnostic, isolated
         // from account-session renewal): the user pasted a credential
