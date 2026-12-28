@@ -353,6 +353,15 @@ fun SettingsScreen(
                         modifier = Modifier.padding(start = 4.dp, top = 4.dp),
                     )
                 }
+                Text(
+                    text = "Legacy server secret (VAULT_API_SECRET) — only for pre-account " +
+                        "installs and connection diagnostics. Google sign-in doesn't need " +
+                        "this: Test connection with a pasted value checks only that value, " +
+                        "never your account session.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.textTertiary,
+                    modifier = Modifier.padding(start = 4.dp, top = 6.dp),
+                )
 
                 Spacer(Modifier.height(12.dp))
 

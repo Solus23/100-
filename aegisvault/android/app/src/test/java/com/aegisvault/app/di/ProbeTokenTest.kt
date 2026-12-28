@@ -47,6 +47,58 @@ class ProbeTokenTest {
 }
 
 /**
+ * Manual "Test connection" diagnostic selection.
+ *
+ * Production bug: pasting a token and tapping Test connection reported
+ * "Your sign-in couldn't be refreshed. Sign in again, then tap Retry."
+ * whenever a Firebase identity existed on the phone — the probe routed
+ * into account-session renewal and NEVER presented the pasted value.
+ * An explicit typed value must be tested as-is, in isolation: no
+ * Firebase renewal, no substitution by a stored session. Blank field
+ * means the automatic account-first probe (null).
+ */
+class ExplicitTestTokenTest {
+
+    @Test
+    fun `typed value is the manual diagnostic credential`() {
+        assertEquals("legacy-secret-value", explicitTestToken("legacy-secret-value"))
+        assertEquals("legacy-secret-value", explicitTestToken("  legacy-secret-value  "))
+    }
+
+    @Test
+    fun `blank field means automatic account-first probe`() {
+        assertNull(explicitTestToken(""))
+        assertNull(explicitTestToken("   "))
+    }
+
+    @Test
+    fun `manual value never becomes the vault bearer for a verified user`() {
+        // The diagnostic isolation must not weaken vault selection: a
+        // verified Firebase user presents their account session (or an
+        // empty header driving renewal), never a pasted legacy value —
+        // even when that value was just saved via Test connection.
+        assertEquals(
+            "",
+            selectVaultBearer(
+                providerKind = ProviderKind.FIREBASE,
+                verifiedUid = "uid-1",
+                sessionTokenForVerifiedUser = null,
+                legacySecret = explicitTestToken("pasted-manual-value")!!,
+            ),
+        )
+        assertEquals(
+            "Bearer session-token",
+            selectVaultBearer(
+                providerKind = ProviderKind.FIREBASE,
+                verifiedUid = "uid-1",
+                sessionTokenForVerifiedUser = "session-token",
+                legacySecret = explicitTestToken("pasted-manual-value")!!,
+            ),
+        )
+    }
+}
+
+/**
  * Regression pin for the fresh-install "Bearer secret rejected" failure:
  * after uninstall + reinstall the phone holds NO stored backend session.
  * A verified Firebase user must never be sent down the legacy-secret path

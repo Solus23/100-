@@ -720,7 +720,8 @@ class AppContainer(context: Context) {
      * client retries a sleeping instance's platform error pages, so a cold start
      * reads as slow, not as broken.
      */
-    suspend fun probeConnection(): ConnectionStatus = withContext(NonCancellable + Dispatchers.IO) {
+    suspend fun probeConnection(manualToken: String? = null): ConnectionStatus =
+        withContext(NonCancellable + Dispatchers.IO) {
         // NonCancellable: callers assign the result into connectionStatus
         // after awaiting. If a caller is cancelled mid-probe (tab switch,
         // navigation, leaving Settings), a cancellable withContext would
@@ -728,6 +729,19 @@ class AppContainer(context: Context) {
         // leaving the status stuck at Checking, which in turn suppresses
         // every later auto-probe (the Vault screen skips while Checking).
         // The per-call timeout below bounds the wait itself.
+        // Manual diagnostic (Settings "Test connection" with a typed
+        // value): test EXACTLY that credential, in isolation. It must
+        // never trigger Firebase renewal — the failure this fixes was a
+        // signed-in identity routing the test into session refresh and
+        // reporting a Google sign-in problem for a credential that was
+        // never presented — and it never touches the stored account
+        // session. Vault calls are unaffected either way: a verified
+        // user never presents the legacy secret (selectVaultBearer), so
+        // a pasted value cannot bypass account isolation.
+        val manual = manualToken?.let(::explicitTestToken)
+        if (manual != null) {
+            return@withContext probeHealth(manual, manualDiagnostic = true)
+        }
         // Session-first, like every vault call (see vaultBearer): a fresh
         // install that just signed in with Google has a backend session but
         // no legacy secret yet, and the probe must not report that as a
@@ -797,14 +811,25 @@ class AppContainer(context: Context) {
                 },
             )
         }
+        return@withContext probeHealth(token, manualDiagnostic = false)
+    }
+
+    /**
+     * Presents ONE credential to `/health?deep=1` and maps the verdict.
+     * Shared by the automatic account-session probe and the manual
+     * pasted-token diagnostic so both mean the same by "online"; the
+     * only difference is wording on rejection/timeout (manual copy
+     * names the pasted value and never blames the Google sign-in).
+     */
+    private fun probeHealth(token: String, manualDiagnostic: Boolean): ConnectionStatus {
         if (token.any { it.code < 0x20 || it.code > 0x7E }) {
-            return@withContext ConnectionStatus.Broken(
+            return ConnectionStatus.Broken(
                 "The credential contains characters that can't be sent. Use plain ASCII only.",
             )
         }
         val started = System.currentTimeMillis()
         val url = settings.normalizedBaseUrl().trimEnd('/') + "/health?deep=1"
-        runCatching {
+        return runCatching {
             val request = okhttp3.Request.Builder()
                 .url(url)
                 .header("Authorization", "Bearer $token")
@@ -818,7 +843,17 @@ class AppContainer(context: Context) {
             call.execute().use { response ->
                 when {
                     response.isSuccessful -> ConnectionStatus.Online(System.currentTimeMillis() - started)
-                    response.code == 401 || response.code == 403 -> ConnectionStatus.Unauthorized
+                    response.code == 401 || response.code == 403 ->
+                        if (manualDiagnostic) {
+                            ConnectionStatus.Broken(
+                                "The pasted token was rejected by the server (HTTP ${response.code}). " +
+                                    "If it's the legacy server secret, check it matches the bridge's " +
+                                    "VAULT_API_SECRET exactly. Google sign-in is unaffected — it uses " +
+                                    "your account session, not this value.",
+                            )
+                        } else {
+                            ConnectionStatus.Unauthorized
+                        }
                     else -> {
                         // The bridge puts the failing check in `error.message`; older
                         // builds only filled `checks.*Error`.
@@ -842,8 +877,13 @@ class AppContainer(context: Context) {
         }.getOrElse { error ->
             ConnectionStatus.Broken(
                 if (error is java.net.SocketTimeoutException) {
-                    "The server didn't answer in time — it may be waking up " +
-                        "(free servers sleep). Wait a moment and tap Retry."
+                    if (manualDiagnostic) {
+                        "The server didn't answer in time with the pasted token — it may be " +
+                            "waking up (free servers sleep). Tap Test connection again in a moment."
+                    } else {
+                        "The server didn't answer in time — it may be waking up " +
+                            "(free servers sleep). Wait a moment and tap Retry."
+                    }
                 } else {
                     describeNetworkError(error)
                 },
@@ -967,6 +1007,16 @@ class AppContainer(context: Context) {
  */
 internal fun probeToken(sessionToken: String?, secret: String): String? =
     sessionToken?.takeIf { it.isNotBlank() } ?: secret.takeIf { it.isNotBlank() }
+
+/**
+ * The credential an explicit "Test connection" tap presents, when the
+ * user typed a value: exactly that value (trimmed), tested as an
+ * isolated legacy diagnostic. A blank field returns null = automatic
+ * account-first probe. Pure so the selection is unit-testable; the UI
+ * must never route a typed value through account-session renewal.
+ */
+internal fun explicitTestToken(typed: String): String? =
+    typed.trim().takeIf { it.isNotBlank() }
 
 /**
  * Pure vault-bearer selection behind [AppContainer.vaultBearer], pinned by

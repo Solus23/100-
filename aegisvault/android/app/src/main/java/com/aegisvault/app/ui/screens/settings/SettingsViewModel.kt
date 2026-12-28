@@ -7,6 +7,7 @@ import com.aegisvault.app.core.network.ApiResult
 import com.aegisvault.app.domain.usecase.UploadFileUseCase
 import com.aegisvault.app.data.prefs.SecureSettings
 import com.aegisvault.app.di.AppContainer
+import com.aegisvault.app.di.explicitTestToken
 import com.aegisvault.app.di.ConnectionStatus
 import com.aegisvault.app.domain.backup.IndexBackupService
 import com.aegisvault.app.core.security.MasterKeyBackup
@@ -553,7 +554,15 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             }
             updateSecret(typed)
         }
-        if (!container.hasUsableCredential()) {
+        // A typed value is tested AS-IS (manual diagnostic, isolated
+        // from account-session renewal): the user pasted a credential
+        // and tapped Test to check THAT credential — routing it through
+        // Firebase refresh (or ignoring it whenever a Firebase identity
+        // exists) reported sign-in problems for a value never presented.
+        // The usable-credential gate applies only to the automatic
+        // account-first probe (blank field).
+        val manualToken = explicitTestToken(typed)
+        if (manualToken == null && !container.hasUsableCredential()) {
             container.connectionStatus.value = ConnectionStatus.Broken(
                 "No sign-in or secret on this phone yet. Sign in with Google, or paste the " +
                     "server secret into the token box, then tap Test connection.",
@@ -566,7 +575,8 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         // connectionStatus (see the doc above), and a cancelled ViewModel
         // scope must not silently discard it back into a stuck "Checking".
         container.appScope.launch {
-            container.connectionStatus.value = container.probeConnection()
+            container.connectionStatus.value =
+                container.probeConnection(manualToken = manualToken)
         }
         return true
     }
