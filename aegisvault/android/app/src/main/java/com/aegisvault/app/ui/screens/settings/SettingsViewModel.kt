@@ -7,6 +7,7 @@ import com.aegisvault.app.core.network.ApiResult
 import com.aegisvault.app.domain.usecase.UploadFileUseCase
 import com.aegisvault.app.data.prefs.SecureSettings
 import com.aegisvault.app.di.AppContainer
+import com.aegisvault.app.di.explicitTestToken
 import com.aegisvault.app.di.ConnectionStatus
 import com.aegisvault.app.domain.backup.IndexBackupService
 import com.aegisvault.app.core.security.MasterKeyBackup
@@ -539,21 +540,33 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                 )
                 return false
             }
+            // Normalize pastes that include the "Bearer " scheme (or a whole
+            // "Authorization: Bearer ..." line): the credential itself is
+            // what must be length-checked, saved, and later presented.
+            val credential = explicitTestToken(typed).orEmpty()
             // The bridge refuses to start with a secret under 16 characters, so a
             // shorter one cannot be right. Say how much arrived: that shows at once
             // whether the paste was cut off. Nothing is saved in this case.
             val minLength = 16
-            if (typed.length < minLength) {
+            if (credential.length < minLength) {
                 container.connectionStatus.value = ConnectionStatus.Broken(
-                    "Only ${typed.length} characters reached the app, but the server's secret " +
+                    "Only ${credential.length} characters reached the app, but the server's secret " +
                         "is at least $minLength, so it was probably cut off when pasting. " +
                         "Tap the eye icon to see what was received. Your saved secret was not changed.",
                 )
                 return false
             }
-            updateSecret(typed)
+            updateSecret(credential)
         }
-        if (!container.hasUsableCredential()) {
+        // A typed value is tested AS-IS (manual diagnostic, isolated
+        // from account-session renewal): the user pasted a credential
+        // and tapped Test to check THAT credential — routing it through
+        // Firebase refresh (or ignoring it whenever a Firebase identity
+        // exists) reported sign-in problems for a value never presented.
+        // The usable-credential gate applies only to the automatic
+        // account-first probe (blank field).
+        val manualToken = explicitTestToken(typed)
+        if (manualToken == null && !container.hasUsableCredential()) {
             container.connectionStatus.value = ConnectionStatus.Broken(
                 "No sign-in or secret on this phone yet. Sign in with Google, or paste the " +
                     "server secret into the token box, then tap Test connection.",
@@ -566,7 +579,8 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         // connectionStatus (see the doc above), and a cancelled ViewModel
         // scope must not silently discard it back into a stuck "Checking".
         container.appScope.launch {
-            container.connectionStatus.value = container.probeConnection()
+            container.connectionStatus.value =
+                container.probeConnection(manualToken = manualToken)
         }
         return true
     }

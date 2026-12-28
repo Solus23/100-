@@ -42,6 +42,8 @@ class AuthViewModel(
     private val deviceLabel: String? = null,
     /** Backoff between restore-time renewal retries; tests inject zero. */
     private val renewalRetryDelayMs: (Int) -> Long = { attempt -> 1_000L shl attempt },
+    /** Clock for the renewal backoff gate; tests inject a controllable one. */
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
     /**
      * Outcome of one renewal attempt. The Transient/Invalid split is the
@@ -100,7 +102,49 @@ class AuthViewModel(
 
         /** The deployment already holds its maximum number of accounts (403). */
         data class AccountLimitReached(val error: BackendAuthException) : RenewalOutcome
+
+        /**
+         * The bridge's /auth rate limiter answered 429. Retrying right
+         * away only extends the lockout (every probe/sync/authenticator
+         * call re-enters renewal), so this outcome engages the renewal
+         * backoff gate: subsequent renewals return this outcome WITHOUT
+         * touching the network until the cooldown elapses. The user is
+         * already signed in — re-signing-in cannot help; waiting can.
+         */
+        data class RateLimited(val error: BackendAuthException) : RenewalOutcome
+
+        /**
+         * The bridge cannot verify sign-ins right now (503
+         * AUTH_CERTS_UNAVAILABLE: its signing-certificate fetch failed).
+         * A server-side condition that retrying within seconds cannot
+         * change — same backoff gate as [RateLimited], distinct message.
+         */
+        data class AuthUnavailable(val error: BackendAuthException) : RenewalOutcome
     }
+
+    // Renewal backoff gate (RateLimited / AuthUnavailable only). Generic
+    // transient failures are deliberately NOT gated: a sleeping bridge is
+    // awake on the next attempt, and restore already spaces its retries.
+    // The gate exists so probes/sync/authenticator calls cannot sustain a
+    // 429 lockout against the bridge's 30/min /auth limiter — the failure
+    // mode behind "sign in again, then tap Retry" loops that never clear.
+    private val renewalGateUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+    @Volatile
+    private var gatedOutcome: RenewalOutcome? = null
+
+    private fun engageRenewalGate(outcome: RenewalOutcome) {
+        gatedOutcome = outcome
+        renewalGateUntilMs.set(nowMs() + RENEWAL_GATE_MS)
+    }
+
+    private fun clearRenewalGate() {
+        gatedOutcome = null
+        renewalGateUntilMs.set(0L)
+    }
+
+    private fun gatedOutcomeIfActive(): RenewalOutcome? =
+        if (nowMs() < renewalGateUntilMs.get()) gatedOutcome else null
 
     private enum class RestoreBackendOutcome {
         READY, TRANSIENT, DEAD, NOT_CONFIGURED, EMAIL_UNVERIFIED, DATABASE_UNAVAILABLE,
@@ -222,6 +266,10 @@ class AuthViewModel(
         data object TokenExpired : FreshTokenResult
         data object Rejected : FreshTokenResult
         data object Unavailable : FreshTokenResult
+        /** Bridge rate limiter (429): wait out the window, then retry. */
+        data object RateLimited : FreshTokenResult
+        /** Bridge cannot verify sign-ins right now (503 certs): retry later. */
+        data object AuthUnavailable : FreshTokenResult
     }
 
     /**
@@ -271,6 +319,10 @@ class AuthViewModel(
                 ?.let { FreshTokenResult.Token(it) } ?: FreshTokenResult.TokenExpired
             is RenewalOutcome.Invalid -> sessions.validAccessToken()
                 ?.let { FreshTokenResult.Token(it) } ?: FreshTokenResult.Rejected
+            is RenewalOutcome.RateLimited -> sessions.validAccessToken()
+                ?.let { FreshTokenResult.Token(it) } ?: FreshTokenResult.RateLimited
+            is RenewalOutcome.AuthUnavailable -> sessions.validAccessToken()
+                ?.let { FreshTokenResult.Token(it) } ?: FreshTokenResult.AuthUnavailable
             else -> storedOrUnavailable()
         }
     }
@@ -295,6 +347,11 @@ class AuthViewModel(
                 // A down account database is retryable, not a rejection —
                 // and a fresh exchange would hit the same database.
                 if (e.isDatabaseUnavailable) return RenewalOutcome.DatabaseUnavailable(e)
+                // Rate-limited / unverifiable: a fresh exchange would hit
+                // the same limiter / verifier seconds later — report the
+                // class (the gate then spaces any further attempts).
+                if (e.isRateLimited) return RenewalOutcome.RateLimited(e)
+                if (e.isAuthUnavailable) return RenewalOutcome.AuthUnavailable(e)
                 if (e.isTransient) return RenewalOutcome.Transient(e)
                 // Definitively rejected: fall through to a fresh exchange.
             } catch (e: Exception) {
@@ -308,6 +365,7 @@ class AuthViewModel(
         // make the SDK's cached token stale server-side while it still
         // looks fresh locally). Every other failure classifies at once.
         var forcedRetry = false
+        var timeoutRetried = false
         while (true) {
             val idToken = try {
                 provider.accessToken(forceRefresh = forcedRetry)?.value
@@ -327,6 +385,16 @@ class AuthViewModel(
             } catch (e: BackendAuthException) {
                 if (e.isTokenExpired && !forcedRetry) {
                     forcedRetry = true
+                    continue
+                }
+                // Cold-start tolerance: a free-tier bridge waking up eats
+                // the first call's whole read budget. By the retry the
+                // instance is awake, so one immediate re-attempt (after a
+                // short pause) converts the common case instead of
+                // surfacing a failure the user must manually retry.
+                if (e.isTimeout && !timeoutRetried) {
+                    timeoutRetried = true
+                    delay(renewalRetryDelayMs(0))
                     continue
                 }
                 return classifyExchangeFailure(e)
@@ -351,6 +419,8 @@ class AuthViewModel(
         e.isInviteInvalid -> RenewalOutcome.InviteInvalid(e)
         e.isAccountLimitReached -> RenewalOutcome.AccountLimitReached(e)
         e.isDatabaseUnavailable -> RenewalOutcome.DatabaseUnavailable(e)
+        e.isRateLimited -> RenewalOutcome.RateLimited(e)
+        e.isAuthUnavailable -> RenewalOutcome.AuthUnavailable(e)
         e.isTransient -> RenewalOutcome.Transient(e)
         e.isTokenExpired -> RenewalOutcome.TokenExpired(e)
         else -> RenewalOutcome.Invalid(e)
@@ -369,8 +439,21 @@ class AuthViewModel(
                     return RenewalOutcome.Fresh(stored.toBackendSession())
                 }
             }
+            // Backoff gate: a recent 429 / certs outage already told us
+            // retrying now cannot succeed. Return the typed outcome
+            // without touching the network so probes, sync and the
+            // authenticator cannot sustain the lockout. (Explicit
+            // sign-in does not pass through here — establishBackendSession
+            // calls the backend directly and clears the gate on success.)
+            gatedOutcomeIfActive()?.let { return it }
             val generation = refreshGeneration.get()
             val outcome = attemptRenewal(user)
+            when (outcome) {
+                is RenewalOutcome.RateLimited, is RenewalOutcome.AuthUnavailable ->
+                    engageRenewalGate(outcome)
+                is RenewalOutcome.Fresh -> clearRenewalGate()
+                else -> Unit
+            }
             if (refreshGeneration.get() != generation) {
                 // Signed out mid-flight: discard whatever came back.
                 return RenewalOutcome.Invalid(null)
@@ -550,6 +633,14 @@ class AuthViewModel(
                 is RenewalOutcome.InviteRequired,
                 is RenewalOutcome.InviteInvalid,
                 -> return RestoreBackendOutcome.INVITE_REQUIRED
+                // Rate-limited / bridge-side verification outage: the
+                // renewal gate now spaces further attempts, so spinning
+                // the restore loop against it is pointless — land
+                // TRANSIENT (gate lifts, session untouched) and let the
+                // first token-needing call retry after the cooldown.
+                is RenewalOutcome.RateLimited,
+                is RenewalOutcome.AuthUnavailable,
+                -> return RestoreBackendOutcome.TRANSIENT
                 is RenewalOutcome.AccountLimitReached ->
                     return RestoreBackendOutcome.ACCOUNT_LIMIT_REACHED
                 is RenewalOutcome.DatabaseUnavailable -> {
@@ -599,6 +690,9 @@ class AuthViewModel(
                 session.refreshToken,
                 session.refreshExpiresAtMs,
             )
+            // Explicit sign-in is the user's escape hatch from the renewal
+            // gate: a completed exchange proves the bridge answers again.
+            clearRenewalGate()
             null
         } catch (e: CancellationException) {
             throw e
@@ -1012,6 +1106,7 @@ class AuthViewModel(
         // Invalidate any in-flight renewal first: its result must not be
         // stored after the clear below resurrects the session.
         refreshGeneration.incrementAndGet()
+        clearRenewalGate()
         val accessToken = sessions.current()?.token?.value
         val backendClient = backend
         if (backendClient != null && provider.kind == ProviderKind.FIREBASE && accessToken != null) {
@@ -1176,9 +1271,11 @@ class AuthViewModel(
 
     private fun setBusy(busy: Boolean) = _state.update { it.copy(busy = busy, error = null) }
 
-    private companion object {
+    internal companion object {
         const val MIN_PASSWORD_LENGTH = 6
         const val SUCCESS_DELAY_MS = 900L
+        /** Backoff-gate cooldown for 429 / certs outcomes (limiter window). */
+        const val RENEWAL_GATE_MS = 60_000L
         /** Status poll spacing: stays well under the bridge /auth limiter. */
         private const val DELETION_POLL_INTERVAL_MS = 2_500L
         /** Overall polling budget before the dialog hands control back. */

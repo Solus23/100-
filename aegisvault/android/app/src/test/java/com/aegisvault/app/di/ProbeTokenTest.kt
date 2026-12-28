@@ -3,6 +3,7 @@ package com.aegisvault.app.di
 import com.aegisvault.app.auth.ProviderKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -43,6 +44,87 @@ class ProbeTokenTest {
         assertNull(probeToken(null, ""))
         assertNull(probeToken(null, "   "))
         assertNull(probeToken("", ""))
+    }
+}
+
+/**
+ * Manual "Test connection" diagnostic selection.
+ *
+ * Production bug: pasting a token and tapping Test connection reported
+ * "Your sign-in couldn't be refreshed. Sign in again, then tap Retry."
+ * whenever a Firebase identity existed on the phone — the probe routed
+ * into account-session renewal and NEVER presented the pasted value.
+ * An explicit typed value must be tested as-is, in isolation: no
+ * Firebase renewal, no substitution by a stored session. Blank field
+ * means the automatic account-first probe (null).
+ */
+class ExplicitTestTokenTest {
+
+    @Test
+    fun `typed value is the manual diagnostic credential`() {
+        assertEquals("legacy-secret-value", explicitTestToken("legacy-secret-value"))
+        assertEquals("legacy-secret-value", explicitTestToken("  legacy-secret-value  "))
+    }
+
+    @Test
+    fun `blank field means automatic account-first probe`() {
+        assertNull(explicitTestToken(""))
+        assertNull(explicitTestToken("   "))
+    }
+
+    @Test
+    fun `pasted Bearer scheme is stripped before presenting`() {
+        // Regression: pasting the whole "Bearer <value>" header made the
+        // app send "Bearer Bearer <value>", which the bridge compared
+        // against VAULT_API_SECRET verbatim and rejected with 401 — even
+        // though the credential itself was correct.
+        assertEquals("legacy-secret-value", explicitTestToken("Bearer legacy-secret-value"))
+        assertEquals("legacy-secret-value", explicitTestToken("bearer  legacy-secret-value"))
+        assertEquals("legacy-secret-value", explicitTestToken("BEARER legacy-secret-value"))
+        assertEquals(
+            "legacy-secret-value",
+            explicitTestToken("Authorization: Bearer legacy-secret-value"),
+        )
+        assertEquals(
+            "legacy-secret-value",
+            explicitTestToken("Bearer Bearer legacy-secret-value"),
+        )
+    }
+
+    @Test
+    fun `scheme-like secret without following whitespace is untouched`() {
+        assertEquals("BearerXlegacy-secret", explicitTestToken("BearerXlegacy-secret"))
+        // A bare scheme word (no value after it) is not a prefix to strip;
+        // it passes through unchanged and the UI's minimum-length check
+        // rejects it with a clear message before anything is presented.
+        assertEquals("Bearer", explicitTestToken("Bearer"))
+        assertEquals("Bearer", explicitTestToken("Bearer "))
+    }
+
+    @Test
+    fun `manual value never becomes the vault bearer for a verified user`() {
+        // The diagnostic isolation must not weaken vault selection: a
+        // verified Firebase user presents their account session (or an
+        // empty header driving renewal), never a pasted legacy value —
+        // even when that value was just saved via Test connection.
+        assertEquals(
+            "",
+            selectVaultBearer(
+                providerKind = ProviderKind.FIREBASE,
+                verifiedUid = "uid-1",
+                sessionTokenForVerifiedUser = null,
+                legacySecret = explicitTestToken("pasted-manual-value")!!,
+            ),
+        )
+        assertEquals(
+            "Bearer session-token",
+            selectVaultBearer(
+                providerKind = ProviderKind.FIREBASE,
+                verifiedUid = "uid-1",
+                sessionTokenForVerifiedUser = "session-token",
+                legacySecret = explicitTestToken("pasted-manual-value")!!,
+            ),
+        )
     }
 }
 
@@ -128,5 +210,40 @@ class VaultBearerSelectionTest {
                 legacySecret = "legacy-secret-value",
             ),
         )
+    }
+}
+
+/**
+ * Manual-diagnostic rejection wording. The bridge distinguishes a wrong
+ * legacy secret from account-only mode by stable error codes; the app
+ * must surface the right one (and the server's sanitized message)
+ * instead of a single generic 401 explanation.
+ */
+class ManualRejectionMessageTest {
+
+    @Test
+    fun `wrong legacy secret names the mismatch and quotes the server`() {
+        val text = manualRejectionMessage(401, "INVALID_VAULT_SECRET", "Invalid vault API secret")
+        assertTrue(text.contains("HTTP 401"))
+        assertTrue(text.contains("Invalid vault API secret"))
+        assertTrue(text.contains("doesn't match the bridge's VAULT_API_SECRET"))
+        assertTrue(text.contains("Google sign-in is unaffected"))
+    }
+
+    @Test
+    fun `account-only mode is explained as by-design, not a typo`() {
+        val text = manualRejectionMessage(401, "INVALID_SESSION_TOKEN", "Invalid or expired session token")
+        assertTrue(text.contains("account-only mode"))
+        assertTrue(text.contains("does not accept the pasted secret"))
+        val required = manualRejectionMessage(401, "SESSION_TOKEN_REQUIRED", null)
+        assertTrue(required.contains("account-only mode"))
+    }
+
+    @Test
+    fun `unknown code falls back to generic guidance with server detail`() {
+        val text = manualRejectionMessage(403, null, "Forbidden")
+        assertTrue(text.contains("HTTP 403"))
+        assertTrue(text.contains("Server says: Forbidden"))
+        assertTrue(text.contains("VAULT_API_SECRET exactly"))
     }
 }

@@ -720,7 +720,8 @@ class AppContainer(context: Context) {
      * client retries a sleeping instance's platform error pages, so a cold start
      * reads as slow, not as broken.
      */
-    suspend fun probeConnection(): ConnectionStatus = withContext(NonCancellable + Dispatchers.IO) {
+    suspend fun probeConnection(manualToken: String? = null): ConnectionStatus =
+        withContext(NonCancellable + Dispatchers.IO) {
         // NonCancellable: callers assign the result into connectionStatus
         // after awaiting. If a caller is cancelled mid-probe (tab switch,
         // navigation, leaving Settings), a cancellable withContext would
@@ -728,6 +729,19 @@ class AppContainer(context: Context) {
         // leaving the status stuck at Checking, which in turn suppresses
         // every later auto-probe (the Vault screen skips while Checking).
         // The per-call timeout below bounds the wait itself.
+        // Manual diagnostic (Settings "Test connection" with a typed
+        // value): test EXACTLY that credential, in isolation. It must
+        // never trigger Firebase renewal — the failure this fixes was a
+        // signed-in identity routing the test into session refresh and
+        // reporting a Google sign-in problem for a credential that was
+        // never presented — and it never touches the stored account
+        // session. Vault calls are unaffected either way: a verified
+        // user never presents the legacy secret (selectVaultBearer), so
+        // a pasted value cannot bypass account isolation.
+        val manual = manualToken?.let(::explicitTestToken)
+        if (manual != null) {
+            return@withContext probeHealth(manual, manualDiagnostic = true)
+        }
         // Session-first, like every vault call (see vaultBearer): a fresh
         // install that just signed in with Google has a backend session but
         // no legacy secret yet, and the probe must not report that as a
@@ -762,6 +776,15 @@ class AppContainer(context: Context) {
                 com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.Rejected ->
                     tokenFailure = "Your sign-in was rejected by the server. " +
                         "Sign in again, then tap Retry."
+                com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.RateLimited ->
+                    // The user is already signed in; re-signing-in only
+                    // burns more of the same rate-limit window. The
+                    // renewal gate spaces attempts — say so plainly.
+                    tokenFailure = "Too many sign-in attempts just now. " +
+                        "Wait a minute, then tap Retry — no need to sign in again."
+                com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.AuthUnavailable ->
+                    tokenFailure = "The server can't verify sign-ins right now. " +
+                        "Your sign-in is saved — tap Retry in a few minutes."
                 com.aegisvault.app.auth.AuthViewModel.FreshTokenResult.Unavailable -> Unit
             }
         }
@@ -777,26 +800,46 @@ class AppContainer(context: Context) {
         if (token.isNullOrBlank()) {
             return@withContext ConnectionStatus.Broken(
                 if (verifiedUid != null) {
-                    "Your sign-in couldn't be refreshed. Sign in again, then tap Retry."
+                    // Reachable only for a plain transient failure now
+                    // (rate-limit / certs / DB / config / rejection have
+                    // their own messages above). The user IS signed in —
+                    // re-signing-in cannot fix a network failure.
+                    "Can't reach the server to refresh your sign-in. " +
+                        "Check your connection, then tap Retry — your sign-in is saved."
                 } else {
                     "No sign-in or secret on this phone yet. Sign in, or add the server secret in Settings."
                 },
             )
         }
+        return@withContext probeHealth(token, manualDiagnostic = false)
+    }
+
+    /**
+     * Presents ONE credential to `/health?deep=1` and maps the verdict.
+     * Shared by the automatic account-session probe and the manual
+     * pasted-token diagnostic so both mean the same by "online"; the
+     * only difference is wording on rejection/timeout (manual copy
+     * names the pasted value and never blames the Google sign-in).
+     */
+    private fun probeHealth(token: String, manualDiagnostic: Boolean): ConnectionStatus {
         if (token.any { it.code < 0x20 || it.code > 0x7E }) {
-            return@withContext ConnectionStatus.Broken(
+            return ConnectionStatus.Broken(
                 "The credential contains characters that can't be sent. Use plain ASCII only.",
             )
         }
         val started = System.currentTimeMillis()
         val url = settings.normalizedBaseUrl().trimEnd('/') + "/health?deep=1"
-        runCatching {
+        return runCatching {
             val request = okhttp3.Request.Builder()
                 .url(url)
                 .header("Authorization", "Bearer $token")
                 .get()
                 .build()
-            val call = httpClient.newCall(request)
+            // The manual diagnostic bypasses the session authenticator: its
+            // verdict must be about the pasted credential alone, never
+            // rescued (or masked) by a silent session-token retry.
+            val client = if (manualDiagnostic) network.plainClient() else httpClient
+            val call = client.newCall(request)
             // Whole-call deadline (covers the interceptor's retries too), so
             // a sleeping free-tier bridge can't hold the probe for minutes:
             // connect (60s client default) + 3 attempts x 40s read timeout.
@@ -804,7 +847,28 @@ class AppContainer(context: Context) {
             call.execute().use { response ->
                 when {
                     response.isSuccessful -> ConnectionStatus.Online(System.currentTimeMillis() - started)
-                    response.code == 401 || response.code == 403 -> ConnectionStatus.Unauthorized
+                    response.code == 401 || response.code == 403 ->
+                        if (manualDiagnostic) {
+                            // Surface the server's sanitized reason: the bridge
+                            // distinguishes a wrong legacy secret
+                            // (INVALID_VAULT_SECRET) from account-only mode
+                            // (INVALID_SESSION_TOKEN), opposite fixes.
+                            val body = response.body?.string().orEmpty()
+                            val serverError = runCatching {
+                                val error = org.json.JSONObject(body).optJSONObject("error")
+                                (error?.optString("code")?.takeIf { it.isNotBlank() } to
+                                    error?.optString("message")?.takeIf { it.isNotBlank() })
+                            }.getOrDefault(null to null)
+                            ConnectionStatus.Broken(
+                                manualRejectionMessage(
+                                    response.code,
+                                    serverError.first,
+                                    serverError.second,
+                                ),
+                            )
+                        } else {
+                            ConnectionStatus.Unauthorized
+                        }
                     else -> {
                         // The bridge puts the failing check in `error.message`; older
                         // builds only filled `checks.*Error`.
@@ -828,8 +892,13 @@ class AppContainer(context: Context) {
         }.getOrElse { error ->
             ConnectionStatus.Broken(
                 if (error is java.net.SocketTimeoutException) {
-                    "The server didn't answer in time — it may be waking up " +
-                        "(free servers sleep). Wait a moment and tap Retry."
+                    if (manualDiagnostic) {
+                        "The server didn't answer in time with the pasted token — it may be " +
+                            "waking up (free servers sleep). Tap Test connection again in a moment."
+                    } else {
+                        "The server didn't answer in time — it may be waking up " +
+                            "(free servers sleep). Wait a moment and tap Retry."
+                    }
                 } else {
                     describeNetworkError(error)
                 },
@@ -953,6 +1022,73 @@ class AppContainer(context: Context) {
  */
 internal fun probeToken(sessionToken: String?, secret: String): String? =
     sessionToken?.takeIf { it.isNotBlank() } ?: secret.takeIf { it.isNotBlank() }
+
+/**
+ * The credential an explicit "Test connection" tap presents, when the
+ * user typed a value: exactly that value (trimmed), tested as an
+ * isolated legacy diagnostic. A blank field returns null = automatic
+ * account-first probe. Pure so the selection is unit-testable; the UI
+ * must never route a typed value through account-session renewal.
+ */
+internal fun explicitTestToken(typed: String): String? {
+    var value = typed.trim()
+    // Paste artifacts: the whole "Bearer <value>" header value, or even a
+    // copied "Authorization: Bearer <value>" line. Presented as-is the app
+    // would send "Bearer Bearer <value>" and the bridge would compare
+    // "Bearer <value>" against VAULT_API_SECRET — a 401 for a credential
+    // that was actually correct. Strip scheme prefixes (repeatedly, so a
+    // doubly-prefixed paste also survives). A scheme must be followed by
+    // whitespace, so a secret that merely starts with the letters B-e-a-r-e-r
+    // is untouched.
+    while (true) {
+        val stripped = when {
+            value.length > 14 &&
+                value.regionMatches(0, "authorization:", 0, 14, ignoreCase = true) ->
+                value.substring(14).trim()
+            value.length > 6 &&
+                value.regionMatches(0, "bearer", 0, 6, ignoreCase = true) &&
+                value[6].isWhitespace() ->
+                value.substring(6).trim()
+            else -> break
+        }
+        if (stripped == value) break
+        value = stripped
+    }
+    return value.takeIf { it.isNotBlank() }
+}
+
+/**
+ * User-facing wording for a rejected MANUAL diagnostic credential. The
+ * bridge distinguishes a wrong legacy secret (`INVALID_VAULT_SECRET`)
+ * from account-only mode (`SESSION_TOKEN_REQUIRED` /
+ * `INVALID_SESSION_TOKEN`), which need opposite fixes — say which one
+ * instead of one generic rejection. The server's own message is quoted
+ * when present (bridge error messages are client-safe by design).
+ */
+internal fun manualRejectionMessage(
+    httpCode: Int,
+    serverCode: String?,
+    serverMessage: String?,
+): String {
+    val lead = "The pasted token was rejected by the server (HTTP $httpCode)."
+    val detail = serverMessage?.takeIf { it.isNotBlank() }?.let { " Server says: $it" }.orEmpty()
+    return when (serverCode) {
+        "INVALID_VAULT_SECRET" ->
+            "$lead$detail It doesn't match the bridge's VAULT_API_SECRET. " +
+                "Check the value in the bridge's environment (Render dashboard → " +
+                "Environment → VAULT_API_SECRET) and paste it again — a leading " +
+                "\"Bearer \" is tolerated and stripped. Google sign-in is unaffected: " +
+                "it uses your account session, not this value."
+        "SESSION_TOKEN_REQUIRED", "INVALID_SESSION_TOKEN" ->
+            "$lead$detail The server is in account-only mode (AUTH_REQUIRED) and " +
+                "does not accept the pasted secret at all — by design, not a typo. " +
+                "Sign in with Google instead; this box cannot authenticate account data."
+        else ->
+            "$lead$detail If it's the legacy server secret, check it matches the bridge's " +
+                "VAULT_API_SECRET exactly. Google sign-in is unaffected — it uses " +
+                "your account session, not this value."
+    }
+}
 
 /**
  * Pure vault-bearer selection behind [AppContainer.vaultBearer], pinned by

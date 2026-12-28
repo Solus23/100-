@@ -11,11 +11,15 @@ export function createAuthMiddleware(secret) {
     const match = /^Bearer\s+(.+)$/i.exec(header.trim());
     if (!match) {
       res.set('WWW-Authenticate', 'Bearer realm="aegisvault"');
-      return next(unauthorized('Authorization header must be `Bearer <VAULT_API_SECRET>`'));
+      return next(
+        unauthorized('Authorization header must be `Bearer <VAULT_API_SECRET>`', {
+          code: 'BEARER_REQUIRED',
+        }),
+      );
     }
     if (!safeEqual(match[1].trim(), secret)) {
       res.set('WWW-Authenticate', 'Bearer realm="aegisvault"');
-      return next(unauthorized('Invalid vault API secret'));
+      return next(unauthorized('Invalid vault API secret', { code: 'INVALID_VAULT_SECRET' }));
     }
     req.vaultAuthenticated = true;
     return next();

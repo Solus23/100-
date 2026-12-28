@@ -74,13 +74,19 @@ export function createVaultAuthMiddleware({ config, sessionService }) {
 
     if (!token) {
       res.set('WWW-Authenticate', 'Bearer realm="aegisvault"');
-      return next(unauthorized('A TELEVAULT session token is required'));
+      return next(
+        unauthorized('A TELEVAULT session token is required', {
+          code: 'SESSION_TOKEN_REQUIRED',
+        }),
+      );
     }
     try {
       const auth = await sessionService.authenticateAccessToken(token);
       if (!auth) {
         res.set('WWW-Authenticate', 'Bearer realm="aegisvault"');
-        return next(unauthorized('Invalid or expired session token'));
+        return next(
+          unauthorized('Invalid or expired session token', { code: 'INVALID_SESSION_TOKEN' }),
+        );
       }
       if (auth.account.status === 'pending-deletion') {
         return next(

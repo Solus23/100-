@@ -334,6 +334,7 @@ test('AUTH_REQUIRED mode rejects the legacy secret on vault routes', async () =>
   try {
     const legacy = await call(baseUrl, '/items', { token: TEST_SECRET });
     assert.equal(legacy.status, 401);
+    assert.equal(legacy.body.error.code, 'INVALID_SESSION_TOKEN');
 
     const session = await exchange(baseUrl, 'token-ada');
     assert.equal(session.status, 200);
@@ -407,10 +408,14 @@ test('regression: wrong bearer gets the legacy rejection message, newly exchange
     const wrong = await call(baseUrl, '/items', { token: 'wrong-bearer-value' });
     assert.equal(wrong.status, 401);
     assert.equal(wrong.body.error.message, 'Invalid vault API secret');
+    // Stable codes let the Android manual-token diagnostic tell a wrong
+    // secret apart from account-only mode without parsing prose.
+    assert.equal(wrong.body.error.code, 'INVALID_VAULT_SECRET');
 
     const missing = await call(baseUrl, '/items', {});
     assert.equal(missing.status, 401);
     assert.match(missing.body.error.message, /Authorization header must be/);
+    assert.equal(missing.body.error.code, 'BEARER_REQUIRED');
 
     const session = await exchange(baseUrl, 'token-grace');
     assert.equal(session.status, 200);

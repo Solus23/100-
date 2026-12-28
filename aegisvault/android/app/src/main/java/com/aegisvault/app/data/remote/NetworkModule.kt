@@ -43,6 +43,9 @@ class NetworkModule(
     @Volatile
     private var httpClient: OkHttpClient? = null
 
+    @Volatile
+    private var plainHttpClient: OkHttpClient? = null
+
     fun retrofit(): Retrofit {
         val baseUrl = settings.normalizedBaseUrl()
         val existing = cached
@@ -71,6 +74,19 @@ class NetworkModule(
     /** Shared OkHttp client for callers that bypass Retrofit (streams, images). */
     fun client(): OkHttpClient =
         httpClient ?: okHttpClient().also { httpClient = it }
+
+    /**
+     * Authenticator-free variant for diagnostics that must present exactly
+     * one credential and report the server's verdict on THAT credential.
+     * The shared client's session authenticator retries a 401 with the
+     * stored session token, which would mask whether the presented value
+     * works. Shares pool, dispatcher, and interceptors with [client].
+     */
+    fun plainClient(): OkHttpClient =
+        plainHttpClient ?: client().newBuilder()
+            .authenticator(Authenticator.NONE)
+            .build()
+            .also { plainHttpClient = it }
 
     private fun okHttpClient(): OkHttpClient {
         val logging = HttpLoggingInterceptor().apply {

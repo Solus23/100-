@@ -109,6 +109,35 @@ class BackendAuthException(
      */
     val isTransient: Boolean
         get() = httpStatus == null || httpStatus == 429 || httpStatus >= 500
+
+    /**
+     * The bridge's /auth rate limiter answered 429: retrying immediately
+     * (probes, sync, user retry taps) only extends the lockout, so the
+     * renewal layer backs off instead of hammering. Distinct from other
+     * transient failures, where an immediate retry is often exactly right
+     * (e.g. a cold-starting bridge that is awake on the retry).
+     */
+    val isRateLimited: Boolean get() = httpStatus == 429 || code == "RATE_LIMITED"
+
+    /**
+     * No response was received because the call timed out (connect/read) —
+     * the classic signature of a free-tier bridge still waking up. The
+     * cause chain is preserved by the client wrappers for exactly this
+     * discrimination; a null-status failure WITHOUT a timeout cause is a
+     * different beast (DNS, connection refused) and is not retried here.
+     */
+    val isTimeout: Boolean
+        get() {
+            var cursor: Throwable? = cause
+            repeat(4) {
+                // OkHttp surfaces connect/read timeouts as
+                // SocketTimeoutException. java.net.http.HttpTimeoutException
+                // does not exist on Android — never reference it here.
+                if (cursor is java.net.SocketTimeoutException) return true
+                cursor = cursor?.cause
+            }
+            return false
+        }
 }
 
 interface BackendSessionClient {
