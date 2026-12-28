@@ -94,8 +94,11 @@ class ExplicitTestTokenTest {
     @Test
     fun `scheme-like secret without following whitespace is untouched`() {
         assertEquals("BearerXlegacy-secret", explicitTestToken("BearerXlegacy-secret"))
-        assertNull(explicitTestToken("Bearer"))
-        assertNull(explicitTestToken("Bearer "))
+        // A bare scheme word (no value after it) is not a prefix to strip;
+        // it passes through unchanged and the UI's minimum-length check
+        // rejects it with a clear message before anything is presented.
+        assertEquals("Bearer", explicitTestToken("Bearer"))
+        assertEquals("Bearer", explicitTestToken("Bearer "))
     }
 
     @Test
